@@ -13,6 +13,8 @@ import (
 	"autocontentuploadai/internal/agent"
 	"autocontentuploadai/internal/domain"
 	"autocontentuploadai/internal/facebookops"
+	"autocontentuploadai/internal/notebooklmops"
+	"autocontentuploadai/internal/recurrence"
 	"autocontentuploadai/internal/store"
 	"autocontentuploadai/internal/telegramops"
 	"autocontentuploadai/internal/timing"
@@ -30,6 +32,7 @@ type AdminService struct {
 	sourceRewriteDelay time.Duration
 	telegramOps        *telegramops.Client
 	webSearch          *websearch.Client
+	notebookLM         *notebooklmops.Client
 	facebookOps        *facebookops.Client
 	projectSkillsDir   string
 	systemSkillsDir    string
@@ -47,12 +50,13 @@ var (
 	htmlAnchorPattern   = regexp.MustCompile(`(?is)<a\s+href="([^"]+)"[^>]*>.*?</a>`)
 )
 
-func NewAdminService(st store.Store, agentClient *agent.Client, telegramOpsClient *telegramops.Client, webSearchClient *websearch.Client, facebookOpsClient *facebookops.Client, defaultWorkspace, defaultTimezone string, sourceRewriteDelay time.Duration) *AdminService {
+func NewAdminService(st store.Store, agentClient *agent.Client, telegramOpsClient *telegramops.Client, webSearchClient *websearch.Client, notebookLMClient *notebooklmops.Client, facebookOpsClient *facebookops.Client, defaultWorkspace, defaultTimezone string, sourceRewriteDelay time.Duration) *AdminService {
 	return &AdminService{
 		store:              st,
 		agent:              agentClient,
 		telegramOps:        telegramOpsClient,
 		webSearch:          webSearchClient,
+		notebookLM:         notebookLMClient,
 		facebookOps:        facebookOpsClient,
 		defaultWorkspace:   defaultWorkspace,
 		defaultTimezone:    defaultTimezone,
@@ -147,6 +151,45 @@ func (s *AdminService) ConnectFacebookPersonal(ctx context.Context, name, profil
 		ExternalID:  profileID,
 		Config:      map[string]any{},
 	})
+}
+
+func (s *AdminService) CreateRecurringPostRule(ctx context.Context, name, cronExpr, timezone, title, body string, imageURLs, targetChannelIDs []string) (domain.RecurringRule, error) {
+	workspace, err := s.EnsureWorkspace(ctx)
+	if err != nil {
+		return domain.RecurringRule{}, err
+	}
+	tz := strings.TrimSpace(timezone)
+	if tz == "" {
+		tz = workspace.Timezone
+	}
+	nextRunAt, err := recurrence.Next(cronExpr, tz, time.Now())
+	if err != nil {
+		return domain.RecurringRule{}, err
+	}
+	rule := domain.RecurringRule{
+		WorkspaceID: workspace.ID,
+		Name:        strings.TrimSpace(name),
+		CronExpr:    strings.TrimSpace(cronExpr),
+		Timezone:    tz,
+		Status:      domain.RecurringRuleStatusActive,
+		Title:       strings.TrimSpace(title),
+		Body:        strings.TrimSpace(body),
+		ImageURLs:   imageURLs,
+		Metadata:    map[string]any{},
+		NextRunAt:   nextRunAt,
+	}
+	if rule.Name == "" {
+		rule.Name = "cron-" + nextRunAt.Format("20060102150405")
+	}
+	return s.store.CreateRecurringRule(ctx, rule, targetChannelIDs)
+}
+
+func (s *AdminService) ListRecurringRules(ctx context.Context) ([]domain.RecurringRule, error) {
+	workspace, err := s.store.GetWorkspaceByName(ctx, s.defaultWorkspace)
+	if err != nil {
+		return nil, err
+	}
+	return s.store.ListRecurringRules(ctx, workspace.ID)
 }
 
 func (s *AdminService) ListFacebookPagePosts(ctx context.Context, channelID string, limit int) ([]facebookops.PagePost, error) {
@@ -329,6 +372,43 @@ func (s *AdminService) AgentSkills() []agent.SkillInfo {
 		return nil
 	}
 	return s.agent.LoadedSkills()
+}
+
+func (s *AdminService) NotebookLMHealth(ctx context.Context) (map[string]any, error) {
+	if s.notebookLM == nil || !s.notebookLM.Enabled() {
+		return nil, fmt.Errorf("notebooklm operator is not configured")
+	}
+	return s.notebookLM.Health(ctx)
+}
+
+func (s *AdminService) NotebookLMListTools(ctx context.Context) ([]notebooklmops.Tool, error) {
+	if s.notebookLM == nil || !s.notebookLM.Enabled() {
+		return nil, fmt.Errorf("notebooklm operator is not configured")
+	}
+	return s.notebookLM.ListTools(ctx)
+}
+
+func (s *AdminService) NotebookLMListNotebooks(ctx context.Context) (notebooklmops.ToolResult, error) {
+	if s.notebookLM == nil || !s.notebookLM.Enabled() {
+		return notebooklmops.ToolResult{}, fmt.Errorf("notebooklm operator is not configured")
+	}
+	return s.notebookLM.CallTool(ctx, "list_notebooks", map[string]any{})
+}
+
+func (s *AdminService) NotebookLMCallTool(ctx context.Context, name string, arguments map[string]any) (notebooklmops.ToolResult, error) {
+	if s.notebookLM == nil || !s.notebookLM.Enabled() {
+		return notebooklmops.ToolResult{}, fmt.Errorf("notebooklm operator is not configured")
+	}
+	return s.notebookLM.CallTool(ctx, strings.TrimSpace(name), arguments)
+}
+
+func (s *AdminService) NotebookLMSetupAuth(ctx context.Context, showBrowser bool) (notebooklmops.ToolResult, error) {
+	if s.notebookLM == nil || !s.notebookLM.Enabled() {
+		return notebooklmops.ToolResult{}, fmt.Errorf("notebooklm operator is not configured")
+	}
+	return s.notebookLM.CallTool(ctx, "setup_auth", map[string]any{
+		"show_browser": showBrowser,
+	})
 }
 
 func (s *AdminService) GetChatMemory(ctx context.Context, chatID string) (domain.ChatMemory, error) {
@@ -541,7 +621,8 @@ func (s *AdminService) chat(ctx context.Context, chatID, userText, lastTelegramR
 		return direct, err
 	}
 
-	systemPrompt := strings.Join([]string{
+	var promptSections []string
+	promptSections = append(promptSections, strings.Join([]string{
 		"You are the Telegram admin copilot for an automation service.",
 		"Reply in the same language as the user, keep replies concise, and prefer using tools over explaining commands.",
 		"Honor the saved long-term memory when it is relevant, but let the user's current instruction override older memory.",
@@ -564,11 +645,29 @@ func (s *AdminService) chat(ctx context.Context, chatID, userText, lastTelegramR
 		"After web search returns promising links, fetch at least one article before making claims about article details.",
 		"If a search result already points to an article page, call fetch_web_article on that URL before your final reply.",
 		"If a web tool returns an object with an error field, try another result or fall back to clearly labeled search-result summary instead of failing the whole task.",
+		"If the user mentions NotebookLM, notebooks, grounded private knowledge, or asks to research from their own notebook sources, use NotebookLM tools when available.",
+		"If NotebookLM is not authenticated or has no notebooks yet, explain that clearly and guide the user to authenticate or add/select a notebook instead of pretending the feature is unavailable.",
+		"Use NotebookLM for grounded answers from the user's notebooks, and use web search for public internet research.",
+		"If the user wants a post, caption, rewrite, Facebook copy, or Telegram post grounded in NotebookLM, first extract key facts from NotebookLM and then turn those facts into platform-native copy.",
+		"When the same NotebookLM topic continues across follow-up turns, prefer reusing the current notebook and session context unless the user clearly switches topics.",
 		"If the user asks follow-up questions like 'group nay', 'kenh do', 'bai moi nhat', reuse the last Telegram ref from context instead of the current private chat id.",
 		"If the user asks to create or schedule content, call schedule_post with the user's request as the brief.",
 		"If the user asks what is configured or pending, call status or queue tools.",
 		"If a required identifier is missing for retry/cancel, ask for it clearly.",
-	}, "\n")
+	}, "\n"))
+	if s.agent != nil {
+		agentsGuide, systemSkillBlock, userSkillBlock := s.agent.PromptSkillInstructions(userText)
+		if strings.TrimSpace(agentsGuide) != "" {
+			promptSections = append(promptSections, "AGENTS.md guidance:\n"+strings.TrimSpace(agentsGuide))
+		}
+		if strings.TrimSpace(systemSkillBlock) != "" {
+			promptSections = append(promptSections, systemSkillBlock)
+		}
+		if strings.TrimSpace(userSkillBlock) != "" {
+			promptSections = append(promptSections, userSkillBlock)
+		}
+	}
+	systemPrompt := strings.Join(promptSections, "\n\n")
 	userPrompt := userText
 	if memorySummary := renderChatMemory(memory); memorySummary != "" || strings.TrimSpace(activeLastTelegramRef) != "" {
 		var sections []string
@@ -971,6 +1070,18 @@ func (s *AdminService) chat(ctx context.Context, chatID, userText, lastTelegramR
 				},
 			},
 		)
+	}
+	if s.notebookLM != nil && s.notebookLM.Enabled() {
+		notebookLMTools, err := s.notebookLM.ListTools(ctx)
+		if err == nil {
+			for _, tool := range notebookLMTools {
+				toolSpecs = append(toolSpecs, agent.ToolSpec{
+					Name:        notebookLMToolName(tool.Name),
+					Description: "NotebookLM MCP: " + strings.TrimSpace(tool.Description),
+					Parameters:  notebookLMToolSchema(tool.InputSchema),
+				})
+			}
+		}
 	}
 
 	activeTelegramRef := strings.TrimSpace(activeLastTelegramRef)
@@ -1408,6 +1519,26 @@ func (s *AdminService) chat(ctx context.Context, chatID, userText, lastTelegramR
 			payload, err := json.Marshal(article)
 			return string(payload), err
 		default:
+			if s.notebookLM != nil && s.notebookLM.Enabled() && strings.HasPrefix(invocation.Name, "notebooklm_") {
+				args, err := decodeToolArgsMap(invocation.Arguments)
+				if err != nil {
+					return "", err
+				}
+				result, err := s.executeNotebookLMTool(ctx, chatID, userText, &memory, strings.TrimPrefix(invocation.Name, "notebooklm_"), args)
+				if err != nil {
+					return "", err
+				}
+				if len(result.JSON) > 0 {
+					return string(result.JSON), nil
+				}
+				payload, marshalErr := json.Marshal(map[string]any{
+					"text": result.Text,
+				})
+				if marshalErr != nil {
+					return "", marshalErr
+				}
+				return string(payload), nil
+			}
 			return "", fmt.Errorf("unsupported tool: %s", invocation.Name)
 		}
 	}, agent.RunToolChatOptions{OnFinalDelta: onDelta})
@@ -1423,6 +1554,601 @@ func decodeToolArgs(raw string, dst any) error {
 		return nil
 	}
 	return json.Unmarshal([]byte(raw), dst)
+}
+
+func decodeToolArgsMap(raw string) (map[string]any, error) {
+	if strings.TrimSpace(raw) == "" {
+		return map[string]any{}, nil
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return nil, err
+	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	return payload, nil
+}
+
+func notebookLMToolName(name string) string {
+	return "notebooklm_" + strings.TrimSpace(name)
+}
+
+func notebookLMToolSchema(schema map[string]any) map[string]any {
+	if len(schema) == 0 {
+		return map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		}
+	}
+	return schema
+}
+
+func (s *AdminService) executeNotebookLMTool(ctx context.Context, chatID, userText string, memory *domain.ChatMemory, toolName string, args map[string]any) (notebooklmops.ToolResult, error) {
+	if args == nil {
+		args = map[string]any{}
+	}
+
+	switch strings.TrimSpace(toolName) {
+	case "ask_question":
+		preparedArgs, notebookContext, reusedSession, err := s.prepareNotebookLMAskArgs(ctx, *memory, userText, args)
+		if err != nil {
+			return notebooklmops.ToolResult{}, err
+		}
+		result, err := s.notebookLM.CallTool(ctx, toolName, preparedArgs)
+		if err != nil && reusedSession {
+			preparedArgs = cloneToolArgs(preparedArgs)
+			delete(preparedArgs, "session_id")
+			s.clearNotebookSession(memory, notebookContext.key)
+			result, err = s.notebookLM.CallTool(ctx, toolName, preparedArgs)
+		}
+		if err != nil {
+			return notebooklmops.ToolResult{}, err
+		}
+		result = cleanNotebookLMToolResult(toolName, result)
+		if friendly := notebookLMFriendlyFailureText(result); friendly != "" {
+			result.Text = friendly
+		}
+		if updated, memErr := s.updateChatMemory(ctx, chatID, func(target *domain.ChatMemory) {
+			s.applyNotebookLMResultToMemory(target, userText, toolName, preparedArgs, notebookContext, result)
+		}); memErr == nil {
+			*memory = updated
+		}
+		return result, nil
+	default:
+		result, err := s.notebookLM.CallTool(ctx, toolName, args)
+		if err != nil {
+			return notebooklmops.ToolResult{}, err
+		}
+		result = cleanNotebookLMToolResult(toolName, result)
+		if friendly := notebookLMFriendlyFailureText(result); friendly != "" {
+			result.Text = friendly
+		}
+		if updated, memErr := s.updateChatMemory(ctx, chatID, func(target *domain.ChatMemory) {
+			s.applyNotebookLMResultToMemory(target, userText, toolName, args, notebookContextFromArgs(args), result)
+		}); memErr == nil {
+			*memory = updated
+		}
+		return result, nil
+	}
+}
+
+type notebookContext struct {
+	id   string
+	name string
+	url  string
+	key  string
+}
+
+func (s *AdminService) prepareNotebookLMAskArgs(ctx context.Context, memory domain.ChatMemory, userText string, args map[string]any) (map[string]any, notebookContext, bool, error) {
+	prepared := cloneToolArgs(args)
+	ctxInfo := notebookContextFromArgs(prepared)
+
+	if ctxInfo.id == "" && ctxInfo.url == "" {
+		ctxInfo = notebookContextFromMemory(memory)
+		if ctxInfo.id != "" {
+			prepared["notebook_id"] = ctxInfo.id
+		} else if ctxInfo.url != "" {
+			prepared["notebook_url"] = ctxInfo.url
+		}
+	}
+	if ctxInfo.id == "" && ctxInfo.url == "" {
+		auto, err := s.autoMatchNotebook(ctx, userText)
+		if err == nil && (auto.id != "" || auto.url != "") {
+			ctxInfo = auto
+			if ctxInfo.id != "" {
+				prepared["notebook_id"] = ctxInfo.id
+			} else if ctxInfo.url != "" {
+				prepared["notebook_url"] = ctxInfo.url
+			}
+		}
+	}
+	if ctxInfo.key == "" {
+		ctxInfo = notebookContextFromArgs(prepared)
+	}
+
+	reusedSession := false
+	if strings.TrimSpace(stringArg(prepared["session_id"])) == "" && ctxInfo.key != "" {
+		if sessionID := notebookSessionID(memory, ctxInfo.key); sessionID != "" {
+			prepared["session_id"] = sessionID
+			reusedSession = true
+		}
+	}
+
+	question := strings.TrimSpace(stringArg(prepared["question"]))
+	if question != "" && wantsNotebookToWritingWorkflow(userText) {
+		if !strings.Contains(strings.ToLower(question), "do not write a social post yet") {
+			prepared["question"] = question + " Return only grounded facts, concise key points, and any constraints or caveats. Do not write a social post yet."
+		}
+	}
+	return prepared, ctxInfo, reusedSession, nil
+}
+
+func cloneToolArgs(args map[string]any) map[string]any {
+	if len(args) == 0 {
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(args))
+	for k, v := range args {
+		out[k] = v
+	}
+	return out
+}
+
+func stringArg(value any) string {
+	return strings.TrimSpace(fmt.Sprint(value))
+}
+
+func notebookContextFromArgs(args map[string]any) notebookContext {
+	ctx := notebookContext{
+		id:   strings.TrimSpace(stringArg(args["notebook_id"])),
+		url:  strings.TrimSpace(stringArg(args["notebook_url"])),
+		name: strings.TrimSpace(stringArg(args["notebook_name"])),
+	}
+	if ctx.id != "" {
+		ctx.key = "id:" + ctx.id
+	} else if ctx.url != "" {
+		ctx.key = "url:" + ctx.url
+	}
+	return ctx
+}
+
+func notebookContextFromMemory(memory domain.ChatMemory) notebookContext {
+	prefs := notebookPreferenceMap(memory)
+	ctx := notebookContext{
+		id:   prefString(prefs, "active_notebook_id"),
+		name: prefString(prefs, "active_notebook_name"),
+		url:  prefString(prefs, "active_notebook_url"),
+	}
+	if ctx.id == "" {
+		ctx.id = prefString(prefs, "default_notebook_id")
+	}
+	if ctx.name == "" {
+		ctx.name = prefString(prefs, "default_notebook_name")
+	}
+	if ctx.url == "" {
+		ctx.url = prefString(prefs, "default_notebook_url")
+	}
+	if ctx.id != "" {
+		ctx.key = "id:" + ctx.id
+	} else if ctx.url != "" {
+		ctx.key = "url:" + ctx.url
+	}
+	return ctx
+}
+
+func (s *AdminService) autoMatchNotebook(ctx context.Context, userText string) (notebookContext, error) {
+	result, err := s.notebookLM.CallTool(ctx, "list_notebooks", map[string]any{})
+	if err != nil {
+		return notebookContext{}, err
+	}
+	items := extractNotebookList(result)
+	query := normalizeNotebookQuery(userText)
+	bestScore := 0
+	best := notebookContext{}
+	for _, item := range items {
+		score := notebookMatchScore(query, item)
+		if score > bestScore {
+			bestScore = score
+			best = item
+		}
+	}
+	if bestScore < 40 {
+		return notebookContext{}, nil
+	}
+	return best, nil
+}
+
+func extractNotebookList(result notebooklmops.ToolResult) []notebookContext {
+	if len(result.JSON) == 0 {
+		return nil
+	}
+	var payload struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Notebooks []map[string]any `json:"notebooks"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(result.JSON, &payload); err != nil {
+		return nil
+	}
+	out := make([]notebookContext, 0, len(payload.Data.Notebooks))
+	for _, item := range payload.Data.Notebooks {
+		ctx := notebookContext{
+			id:   strings.TrimSpace(fmt.Sprint(item["id"])),
+			name: strings.TrimSpace(fmt.Sprint(item["name"])),
+			url:  strings.TrimSpace(fmt.Sprint(item["url"])),
+		}
+		if ctx.id != "" {
+			ctx.key = "id:" + ctx.id
+		} else if ctx.url != "" {
+			ctx.key = "url:" + ctx.url
+		}
+		if ctx.key != "" {
+			out = append(out, ctx)
+		}
+	}
+	return out
+}
+
+func normalizeNotebookQuery(value string) string {
+	normalized := normalizeUserText(value)
+	normalized = strings.NewReplacer("_", " ", "-", " ", "\n", " ", "\r", " ", "\t", " ").Replace(normalized)
+	return strings.Join(strings.Fields(normalized), " ")
+}
+
+func notebookQueryTokens(query string) []string {
+	stopwords := map[string]struct{}{
+		"notebook": {}, "notebooklm": {}, "telegram": {}, "facebook": {}, "dang": {}, "viet": {}, "bai": {},
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	for _, token := range strings.Fields(query) {
+		if len(token) < 5 {
+			continue
+		}
+		if _, ok := stopwords[token]; ok {
+			continue
+		}
+		if _, ok := seen[token]; ok {
+			continue
+		}
+		seen[token] = struct{}{}
+		out = append(out, token)
+	}
+	return out
+}
+
+func notebookMatchScore(query string, ctx notebookContext) int {
+	if query == "" {
+		return 0
+	}
+	score := 0
+	candidates := []string{
+		normalizeNotebookQuery(ctx.id),
+		normalizeNotebookQuery(ctx.name),
+		normalizeNotebookQuery(ctx.url),
+	}
+	for _, candidate := range candidates {
+		switch {
+		case candidate == "":
+		case candidate == query:
+			score += 120
+		case strings.Contains(candidate, query):
+			score += 90
+		case strings.Contains(query, candidate):
+			score += 70
+		default:
+			matches := 0
+			for _, token := range notebookQueryTokens(query) {
+				if strings.Contains(candidate, token) {
+					matches++
+				}
+			}
+			score += matches * 20
+		}
+	}
+	return score
+}
+
+func cleanNotebookLMToolResult(toolName string, result notebooklmops.ToolResult) notebooklmops.ToolResult {
+	if len(result.JSON) == 0 {
+		result.Text = cleanupNotebookLMAnswer(result.Text)
+		return result
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(result.JSON, &payload); err != nil {
+		result.Text = cleanupNotebookLMAnswer(result.Text)
+		return result
+	}
+	if data, ok := payload["data"].(map[string]any); ok {
+		if answer, ok := data["answer"].(string); ok {
+			data["answer"] = cleanupNotebookLMAnswer(answer)
+		}
+	}
+	if errText, ok := payload["error"].(string); ok {
+		payload["error"] = normalizeNotebookLMError(toolName, errText)
+	}
+	if formatted, err := json.Marshal(payload); err == nil {
+		result.JSON = formatted
+		var pretty any
+		if err := json.Unmarshal(formatted, &pretty); err == nil {
+			if prettyText, err := json.MarshalIndent(pretty, "", "  "); err == nil {
+				result.Text = string(prettyText)
+			}
+		}
+	}
+	result.Text = cleanupNotebookLMAnswer(result.Text)
+	return result
+}
+
+func normalizeNotebookLMError(toolName, value string) string {
+	cleaned := cleanupNotebookLMAnswer(value)
+	lower := strings.ToLower(cleaned)
+	if strings.TrimSpace(toolName) == "ask_question" &&
+		strings.Contains(lower, "query-box-input") &&
+		strings.Contains(lower, "cdk-overlay-backdrop") {
+		return "NotebookLM dang mo hop 'Them nguon' va chan o hoi dap. Kha nang cao notebook nay chua co source tai lieu hoac dang o trang them nguon. Hay mo notebook, them it nhat mot source, roi hoi lai."
+	}
+	return cleaned
+}
+
+func notebookLMFriendlyFailureText(result notebooklmops.ToolResult) string {
+	if len(result.JSON) == 0 {
+		return ""
+	}
+	var payload struct {
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal(result.JSON, &payload); err != nil {
+		return ""
+	}
+	if payload.Success {
+		return ""
+	}
+	errText := strings.TrimSpace(payload.Error)
+	if strings.Contains(strings.ToLower(errText), "them nguon") {
+		return errText
+	}
+	return ""
+}
+
+func cleanupNotebookLMAnswer(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = regexp.MustCompile(`(?is)\n*EXTREMELY IMPORTANT:.*$`).ReplaceAllString(trimmed, "")
+	lines := strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	blank := false
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if regexp.MustCompile(`^\d+$`).MatchString(line) {
+			continue
+		}
+		if strings.Contains(strings.ToLower(line), "you can always ask another question") {
+			continue
+		}
+		if strings.Contains(strings.ToLower(line), "before you reply to the user") {
+			continue
+		}
+		if line == "" {
+			if blank {
+				continue
+			}
+			blank = true
+			out = append(out, "")
+			continue
+		}
+		blank = false
+		out = append(out, line)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func (s *AdminService) applyNotebookLMResultToMemory(memory *domain.ChatMemory, userText, toolName string, args map[string]any, ctx notebookContext, result notebooklmops.ToolResult) {
+	prefs := notebookPreferenceMap(*memory)
+	switch strings.TrimSpace(toolName) {
+	case "add_notebook", "select_notebook", "get_notebook", "update_notebook":
+		if extracted := notebookContextFromToolResult(result); extracted.key != "" {
+			s.setActiveNotebook(memory, extracted, strings.TrimSpace(toolName) == "select_notebook")
+		}
+	case "remove_notebook":
+		removedID := strings.TrimSpace(stringArg(args["id"]))
+		if removedID != "" {
+			s.clearNotebook(memory, "id:"+removedID)
+		}
+	case "close_session", "reset_session":
+		sessionID := strings.TrimSpace(stringArg(args["session_id"]))
+		if sessionID != "" {
+			s.removeNotebookSessionBySessionID(memory, sessionID)
+		}
+	case "ask_question":
+		if extracted := notebookContextFromToolResult(result); extracted.key != "" {
+			ctx = extracted
+		}
+		if ctx.key != "" {
+			s.setActiveNotebook(memory, ctx, false)
+		}
+		if sessionID := notebookSessionIDFromResult(result); sessionID != "" && ctx.key != "" {
+			s.setNotebookSession(memory, ctx.key, sessionID)
+		}
+		if wantsNotebookToWritingWorkflow(userText) {
+			prefs["last_notebook_workflow"] = "content_synthesis"
+		}
+	}
+	memory.Preferences["notebooklm"] = prefs
+}
+
+func notebookPreferenceMap(memory domain.ChatMemory) map[string]any {
+	if memory.Preferences == nil {
+		memory.Preferences = map[string]any{}
+	}
+	current, _ := memory.Preferences["notebooklm"].(map[string]any)
+	if current == nil {
+		current = map[string]any{}
+	}
+	return current
+}
+
+func prefString(prefs map[string]any, key string) string {
+	return strings.TrimSpace(fmt.Sprint(prefs[key]))
+}
+
+func notebookContextFromToolResult(result notebooklmops.ToolResult) notebookContext {
+	if len(result.JSON) == 0 {
+		return notebookContext{}
+	}
+	var payload struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(result.JSON, &payload); err != nil {
+		return notebookContext{}
+	}
+	if payload.Data == nil {
+		return notebookContext{}
+	}
+	if notebook, ok := payload.Data["notebook"].(map[string]any); ok {
+		ctx := notebookContext{
+			id:   strings.TrimSpace(fmt.Sprint(notebook["id"])),
+			name: strings.TrimSpace(fmt.Sprint(notebook["name"])),
+			url:  strings.TrimSpace(fmt.Sprint(notebook["url"])),
+		}
+		if ctx.id != "" {
+			ctx.key = "id:" + ctx.id
+		} else if ctx.url != "" {
+			ctx.key = "url:" + ctx.url
+		}
+		return ctx
+	}
+	if url := strings.TrimSpace(fmt.Sprint(payload.Data["notebook_url"])); url != "" {
+		return notebookContext{url: url, key: "url:" + url}
+	}
+	return notebookContext{}
+}
+
+func notebookSessionIDFromResult(result notebooklmops.ToolResult) string {
+	if len(result.JSON) == 0 {
+		return ""
+	}
+	var payload struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(result.JSON, &payload); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(payload.Data["session_id"]))
+}
+
+func notebookSessionID(memory domain.ChatMemory, notebookKey string) string {
+	prefs := notebookPreferenceMap(memory)
+	sessions, _ := prefs["sessions"].(map[string]any)
+	if sessions == nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(sessions[notebookKey]))
+}
+
+func (s *AdminService) setNotebookSession(memory *domain.ChatMemory, notebookKey, sessionID string) {
+	if notebookKey == "" || sessionID == "" {
+		return
+	}
+	prefs := notebookPreferenceMap(*memory)
+	sessions, _ := prefs["sessions"].(map[string]any)
+	if sessions == nil {
+		sessions = map[string]any{}
+	}
+	sessions[notebookKey] = sessionID
+	prefs["sessions"] = sessions
+	memory.Preferences["notebooklm"] = prefs
+}
+
+func (s *AdminService) clearNotebookSession(memory *domain.ChatMemory, notebookKey string) {
+	if notebookKey == "" {
+		return
+	}
+	prefs := notebookPreferenceMap(*memory)
+	sessions, _ := prefs["sessions"].(map[string]any)
+	if sessions == nil {
+		return
+	}
+	delete(sessions, notebookKey)
+	prefs["sessions"] = sessions
+	memory.Preferences["notebooklm"] = prefs
+}
+
+func (s *AdminService) removeNotebookSessionBySessionID(memory *domain.ChatMemory, sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	prefs := notebookPreferenceMap(*memory)
+	sessions, _ := prefs["sessions"].(map[string]any)
+	if sessions == nil {
+		return
+	}
+	for key, value := range sessions {
+		if strings.TrimSpace(fmt.Sprint(value)) == sessionID {
+			delete(sessions, key)
+		}
+	}
+	prefs["sessions"] = sessions
+	memory.Preferences["notebooklm"] = prefs
+}
+
+func (s *AdminService) setActiveNotebook(memory *domain.ChatMemory, ctx notebookContext, setDefault bool) {
+	if ctx.key == "" {
+		return
+	}
+	prefs := notebookPreferenceMap(*memory)
+	prefs["active_notebook_id"] = ctx.id
+	prefs["active_notebook_name"] = ctx.name
+	prefs["active_notebook_url"] = ctx.url
+	if setDefault || prefString(prefs, "default_notebook_id") == "" && prefString(prefs, "default_notebook_url") == "" {
+		prefs["default_notebook_id"] = ctx.id
+		prefs["default_notebook_name"] = ctx.name
+		prefs["default_notebook_url"] = ctx.url
+	}
+	memory.Preferences["notebooklm"] = prefs
+}
+
+func (s *AdminService) clearNotebook(memory *domain.ChatMemory, notebookKey string) {
+	prefs := notebookPreferenceMap(*memory)
+	activeID := prefString(prefs, "active_notebook_id")
+	activeURL := prefString(prefs, "active_notebook_url")
+	if notebookKey == "id:"+activeID || notebookKey == "url:"+activeURL {
+		delete(prefs, "active_notebook_id")
+		delete(prefs, "active_notebook_name")
+		delete(prefs, "active_notebook_url")
+	}
+	defaultID := prefString(prefs, "default_notebook_id")
+	defaultURL := prefString(prefs, "default_notebook_url")
+	if notebookKey == "id:"+defaultID || notebookKey == "url:"+defaultURL {
+		delete(prefs, "default_notebook_id")
+		delete(prefs, "default_notebook_name")
+		delete(prefs, "default_notebook_url")
+	}
+	sessions, _ := prefs["sessions"].(map[string]any)
+	if sessions != nil {
+		delete(sessions, notebookKey)
+		prefs["sessions"] = sessions
+	}
+	memory.Preferences["notebooklm"] = prefs
+}
+
+func wantsNotebookToWritingWorkflow(userText string) bool {
+	normalized := normalizeUserText(userText)
+	if !strings.Contains(normalized, "notebook") && !strings.Contains(normalized, "notebooklm") {
+		return false
+	}
+	return strings.Contains(normalized, "viet") ||
+		strings.Contains(normalized, "bai ") ||
+		strings.Contains(normalized, "dang ") ||
+		strings.Contains(normalized, "caption") ||
+		strings.Contains(normalized, "rewrite") ||
+		strings.Contains(normalized, "facebook") ||
+		strings.Contains(normalized, "telegram")
 }
 
 func (s *AdminService) checkTelegramMembership(ctx context.Context, candidate string) (map[string]any, error) {
@@ -2170,6 +2896,15 @@ func renderChatMemory(memory domain.ChatMemory) string {
 	lines := make([]string, 0, 1+len(memory.Facts)+len(memory.Preferences))
 	if strings.TrimSpace(memory.LastTelegramRef) != "" {
 		lines = append(lines, "Last Telegram ref: "+strings.TrimSpace(memory.LastTelegramRef))
+	}
+	if notebook := notebookContextFromMemory(memory); notebook.key != "" {
+		label := firstNonEmpty(notebook.name, notebook.id, notebook.url)
+		if label != "" {
+			lines = append(lines, "Active NotebookLM notebook: "+label)
+		}
+		if sessionID := notebookSessionID(memory, notebook.key); sessionID != "" {
+			lines = append(lines, "Active NotebookLM session: "+sessionID)
+		}
 	}
 	if strings.TrimSpace(memory.Notes) != "" {
 		lines = append(lines, "Notes: "+strings.TrimSpace(memory.Notes))

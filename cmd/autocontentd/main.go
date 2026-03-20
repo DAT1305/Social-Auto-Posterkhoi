@@ -8,12 +8,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"autocontentuploadai/internal/agent"
 	"autocontentuploadai/internal/config"
 	"autocontentuploadai/internal/facebookops"
 	"autocontentuploadai/internal/httpapi"
+	"autocontentuploadai/internal/notebooklmops"
 	"autocontentuploadai/internal/publisher"
 	"autocontentuploadai/internal/scheduler"
 	"autocontentuploadai/internal/service"
@@ -40,11 +42,14 @@ func main() {
 	}
 
 	agentClient := agent.NewClient(cfg.AgentBaseURL, cfg.AgentAPIKey, cfg.AgentModel, cfg.AgentTimeout, cfg.AgentSkillsDir)
+	agentClient.ConfigurePromptSources(cfg.AgentUserSkillsDir, detectAgentGuidePath(cfg.AgentGuidePath))
+	agentClient.ReloadSkills()
 	telegramOpsClient := telegramops.New(cfg.TelegramOpsBaseURL, cfg.TelegramOpsAPIKey, cfg.AgentTimeout)
 	webSearchClient := websearch.New(cfg.WebOperatorBaseURL, cfg.WebOperatorAPIKey, cfg.AgentTimeout)
+	notebookLMClient := notebooklmops.New(cfg.NotebookLMBaseURL, cfg.NotebookLMAPIKey, cfg.AgentTimeout)
 	facebookOpsClient := facebookops.New(cfg.FacebookGraphBaseURL, cfg.AgentTimeout)
-	adminService := service.NewAdminService(st, agentClient, telegramOpsClient, webSearchClient, facebookOpsClient, cfg.DefaultWorkspaceName, cfg.DefaultWorkspaceTimezone, cfg.SourceRewriteDelay)
-	adminService.ConfigureSkillDirs(cfg.AgentSkillsDir, detectSystemSkillsDir())
+	adminService := service.NewAdminService(st, agentClient, telegramOpsClient, webSearchClient, notebookLMClient, facebookOpsClient, cfg.DefaultWorkspaceName, cfg.DefaultWorkspaceTimezone, cfg.SourceRewriteDelay)
+	adminService.ConfigureSkillDirs(cfg.AgentUserSkillsDir, detectSystemSkillsDir())
 	if _, err := adminService.EnsureWorkspace(ctx); err != nil {
 		logger.Error("failed to ensure workspace", "error", err)
 		os.Exit(1)
@@ -104,6 +109,19 @@ func detectSystemSkillsDir() string {
 	for _, candidate := range candidates {
 		info, err := os.Stat(candidate)
 		if err == nil && info.IsDir() {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func detectAgentGuidePath(explicit string) string {
+	if strings.TrimSpace(explicit) != "" {
+		return explicit
+	}
+	candidates := []string{"AGENTS.md", "agent.md"}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return candidate
 		}
 	}

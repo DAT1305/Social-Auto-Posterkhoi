@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"autocontentuploadai/internal/domain"
+	"autocontentuploadai/internal/notebooklmops"
 	"autocontentuploadai/internal/service"
 )
 
@@ -95,7 +96,11 @@ func (b *Bot) Run(ctx context.Context) error {
 
 	for {
 		if err := b.pollOnce(ctx); err != nil {
-			return err
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(3 * time.Second):
+			}
 		}
 
 		select {
@@ -136,20 +141,20 @@ func (b *Bot) pollOnce(ctx context.Context) error {
 			chatID := strconv.FormatInt(update.Message.Chat.ID, 10)
 			if err := b.handleMessage(ctx, update.Message.Chat, *update.Message); err != nil {
 				if sendErr := b.sendMessage(ctx, chatID, fmt.Sprintf("Error: %v", err)); sendErr != nil {
-					return sendErr
+					continue
 				}
 			}
 		case update.ChannelPost != nil:
 			if err := b.handleChannelPost(ctx, update.ChannelPost.Chat, *update.ChannelPost); err != nil {
-				return err
+				continue
 			}
 		case update.MyChatMember != nil:
 			if err := b.handleChatMemberUpdate(ctx, *update.MyChatMember); err != nil {
-				return err
+				continue
 			}
 		case update.ChatMember != nil:
 			if err := b.handleChatMemberUpdate(ctx, *update.ChatMember); err != nil {
-				return err
+				continue
 			}
 		}
 	}
@@ -189,6 +194,12 @@ func (b *Bot) handleMessage(ctx context.Context, chat telegramChat, message tele
 		}
 		return nil
 	}
+	if chat.Type == "private" && wantsNotebookLMAuth(text) {
+		go func() {
+			_, _ = b.admin.NotebookLMSetupAuth(context.Background(), true)
+		}()
+		return b.sendMessage(ctx, chatID, "Dang mo NotebookLM login tren may chu chay bot. Sau khi dang nhap xong, dung /notebooklm_health de kiem tra lai.")
+	}
 
 	fields := strings.Fields(text)
 	command := strings.ToLower(fields[0])
@@ -204,6 +215,13 @@ func (b *Bot) handleMessage(ctx context.Context, chat telegramChat, message tele
 			"",
 			"Fallback commands:",
 			"/health",
+			"/notebooklm_health",
+			"/notebooklm_tools",
+			"/notebooklm_notebooks",
+			"/notebooklm_sessions",
+			"/notebooklm_stats",
+			"/notebooklm_call <tool_name> [json_args]",
+			"/notebooklm_auth",
 			"/workspace",
 			"/skills",
 			"/system_skills",
@@ -224,6 +242,8 @@ func (b *Bot) handleMessage(ctx context.Context, chat telegramChat, message tele
 			"/connect_facebook_group <name> <target_id> <token_env_key>",
 			"/connect_facebook_personal <name> <profile_id>",
 			"/source_to <source_ref> <target_channel_id> [rewrite_prompt]",
+			"/cron_to <target_channel_id> | <cron_expr> | <message>",
+			"/cron_rules",
 			"/facebook_posts <channel_id> [limit]",
 			"/facebook_comment_latest <channel_id> <message>",
 			"/retry <job_id>",
@@ -234,6 +254,58 @@ func (b *Bot) handleMessage(ctx context.Context, chat telegramChat, message tele
 			return b.sendMessage(ctx, chatID, "health: not ready - "+err.Error())
 		}
 		return b.sendMessage(ctx, chatID, "health: ready")
+	case "/notebooklm_health":
+		payload, err := b.admin.NotebookLMHealth(ctx)
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, renderNotebookLMHealth(payload))
+	case "/notebooklm_tools":
+		tools, err := b.admin.NotebookLMListTools(ctx)
+		if err != nil {
+			return err
+		}
+		if len(tools) == 0 {
+			return b.sendMessage(ctx, chatID, "NotebookLM: no MCP tools exposed")
+		}
+		lines := []string{"NotebookLM MCP tools:"}
+		for _, tool := range tools {
+			lines = append(lines, "- "+tool.Name)
+		}
+		return b.sendMessage(ctx, chatID, strings.Join(lines, "\n"))
+	case "/notebooklm_notebooks":
+		result, err := b.admin.NotebookLMListNotebooks(ctx)
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, renderNotebookLMToolResult(result))
+	case "/notebooklm_sessions":
+		result, err := b.admin.NotebookLMCallTool(ctx, "list_sessions", map[string]any{})
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, renderNotebookLMToolResult(result))
+	case "/notebooklm_stats":
+		result, err := b.admin.NotebookLMCallTool(ctx, "get_library_stats", map[string]any{})
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, renderNotebookLMToolResult(result))
+	case "/notebooklm_call":
+		toolName, args, err := splitNotebookLMCallArgs(text)
+		if err != nil {
+			return b.sendMessage(ctx, chatID, "usage: /notebooklm_call <tool_name> [json_args]")
+		}
+		result, err := b.admin.NotebookLMCallTool(ctx, toolName, args)
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, renderNotebookLMToolResult(result))
+	case "/notebooklm_auth":
+		go func() {
+			_, _ = b.admin.NotebookLMSetupAuth(context.Background(), true)
+		}()
+		return b.sendMessage(ctx, chatID, "Dang mo NotebookLM login tren may chu chay bot. Sau khi dang nhap xong, dung /notebooklm_health de kiem tra lai.")
 	case "/workspace":
 		workspace, channels, jobs, err := b.admin.WorkspaceStatus(ctx)
 		if err != nil {
@@ -292,6 +364,29 @@ func (b *Bot) handleMessage(ctx context.Context, chat telegramChat, message tele
 			lines = append(lines, fmt.Sprintf("%s %s %s %s", channel.ID, channel.Kind, channel.Name, channel.ExternalID))
 		}
 		return b.sendMessage(ctx, chatID, strings.Join(lines, "\n"))
+	case "/cron_rules":
+		rules, err := b.admin.ListRecurringRules(ctx)
+		if err != nil {
+			return err
+		}
+		if len(rules) == 0 {
+			return b.sendMessage(ctx, chatID, "no recurring cron rules configured")
+		}
+		lines := []string{"recurring rules:"}
+		for _, rule := range rules {
+			lines = append(lines, fmt.Sprintf("- %s | %s | next=%s | targets=%d | %s", rule.ID, rule.CronExpr, rule.NextRunAt.Format(time.RFC3339), len(rule.TargetChannelIDs), rule.Name))
+		}
+		return b.sendMessage(ctx, chatID, strings.Join(lines, "\n"))
+	case "/cron_to":
+		targetChannelID, cronExpr, body, err := splitCronRuleArgs(text)
+		if err != nil {
+			return b.sendMessage(ctx, chatID, "usage: /cron_to <target_channel_id> | <cron_expr> | <message>")
+		}
+		rule, err := b.admin.CreateRecurringPostRule(ctx, "", cronExpr, "", "", body, nil, []string{targetChannelID})
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("created cron rule %s next=%s expr=%s", rule.ID, rule.NextRunAt.Format(time.RFC3339), rule.CronExpr))
 	case "/memory":
 		memory, err := b.admin.GetChatMemory(ctx, chatID)
 		if err != nil {
@@ -559,6 +654,55 @@ func renderMemory(memory domain.ChatMemory) string {
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
+func renderNotebookLMHealth(payload map[string]any) string {
+	status := firstNotebookLMString(payload, "status")
+	lines := []string{"NotebookLM health:"}
+	if status != "" {
+		lines = append(lines, "status="+status)
+	}
+	if notebookLM, ok := payload["notebooklm"].(map[string]any); ok {
+		if data, ok := notebookLM["data"].(map[string]any); ok {
+			if value, ok := data["authenticated"]; ok {
+				lines = append(lines, fmt.Sprintf("authenticated=%v", value))
+			}
+			if value, ok := data["active_sessions"]; ok {
+				lines = append(lines, fmt.Sprintf("active_sessions=%v", value))
+			}
+			if value, ok := data["notebook_url"]; ok {
+				lines = append(lines, fmt.Sprintf("notebook_url=%v", value))
+			}
+			if value, ok := data["troubleshooting_tip"]; ok && strings.TrimSpace(fmt.Sprint(value)) != "" {
+				lines = append(lines, "tip="+strings.TrimSpace(fmt.Sprint(value)))
+			}
+		}
+	}
+	if len(lines) == 1 {
+		raw, _ := json.Marshal(payload)
+		lines = append(lines, string(raw))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func renderNotebookLMToolResult(result notebooklmops.ToolResult) string {
+	if len(result.JSON) > 0 {
+		var pretty any
+		if err := json.Unmarshal(result.JSON, &pretty); err == nil {
+			if formatted, err := json.MarshalIndent(pretty, "", "  "); err == nil {
+				return clampTelegramText(string(formatted))
+			}
+		}
+		return clampTelegramText(string(result.JSON))
+	}
+	return clampTelegramText(strings.TrimSpace(result.Text))
+}
+
+func firstNotebookLMString(payload map[string]any, key string) string {
+	if payload == nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(payload[key]))
+}
+
 func (b *Bot) sendMessage(ctx context.Context, chatID, text string) error {
 	_, err := b.sendMessageAndGetID(ctx, chatID, text)
 	return err
@@ -684,4 +828,53 @@ func splitSkillCreatorArgs(text string) (string, string, string, error) {
 		return "", "", "", fmt.Errorf("invalid skill creator args")
 	}
 	return name, description, instructions, nil
+}
+
+func splitNotebookLMCallArgs(text string) (string, map[string]any, error) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", nil, fmt.Errorf("empty notebooklm call")
+	}
+	parts := strings.SplitN(trimmed, " ", 3)
+	if len(parts) < 2 {
+		return "", nil, fmt.Errorf("missing notebooklm tool")
+	}
+	toolName := strings.TrimSpace(parts[1])
+	if toolName == "" {
+		return "", nil, fmt.Errorf("missing notebooklm tool")
+	}
+	if len(parts) < 3 || strings.TrimSpace(parts[2]) == "" {
+		return toolName, map[string]any{}, nil
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(parts[2])), &args); err != nil {
+		return "", nil, err
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	return toolName, args, nil
+}
+
+func splitCronRuleArgs(text string) (string, string, string, error) {
+	payload := strings.TrimSpace(strings.TrimPrefix(text, "/cron_to"))
+	parts := strings.SplitN(payload, "|", 3)
+	if len(parts) != 3 {
+		return "", "", "", fmt.Errorf("invalid cron args")
+	}
+	targetChannelID := strings.TrimSpace(parts[0])
+	cronExpr := strings.TrimSpace(parts[1])
+	body := strings.TrimSpace(parts[2])
+	if targetChannelID == "" || cronExpr == "" || body == "" {
+		return "", "", "", fmt.Errorf("invalid cron args")
+	}
+	return targetChannelID, cronExpr, body, nil
+}
+
+func wantsNotebookLMAuth(text string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(text))
+	return strings.Contains(normalized, "notebooklm") &&
+		(strings.Contains(normalized, "dang nhap") ||
+			strings.Contains(normalized, "login") ||
+			strings.Contains(normalized, "auth"))
 }

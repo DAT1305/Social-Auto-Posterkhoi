@@ -33,7 +33,7 @@ Use this folder skill.`
 		t.Fatalf("write folder skill: %v", err)
 	}
 
-	skills := loadSkillsFromDir(root)
+	skills := loadSkillsFromDir(root, "system")
 	if len(skills) != 2 {
 		t.Fatalf("expected 2 skills, got %d", len(skills))
 	}
@@ -42,5 +42,33 @@ Use this folder skill.`
 	}
 	if skills[1].Name != "folder-skill" {
 		t.Fatalf("expected second skill folder-skill, got %q", skills[1].Name)
+	}
+}
+
+func TestSelectRelevantSkillsUsesTriggersAndAlwaysOn(t *testing.T) {
+	skills := []skill{
+		{Name: "always", AlwaysOn: true},
+		{Name: "notebooklm_library_operator", Triggers: []string{"notebooklm", "add notebook"}},
+		{Name: "facebook_style_packs", Triggers: []string{"facebook", "fanpage"}},
+	}
+
+	selected := filterRelevantSkills(skills, "dang nhap notebooklm va add notebook cho toi")
+	if len(selected) < 2 {
+		t.Fatalf("expected always-on + notebook skill, got %#v", selected)
+	}
+	if selected[0].Name != "always" {
+		t.Fatalf("expected always-on skill first, got %#v", selected)
+	}
+	foundNotebook := false
+	for _, item := range selected {
+		if item.Name == "notebooklm_library_operator" {
+			foundNotebook = true
+		}
+		if item.Name == "facebook_style_packs" {
+			t.Fatalf("did not expect unrelated facebook skill in %#v", selected)
+		}
+	}
+	if !foundNotebook {
+		t.Fatalf("expected notebook skill in %#v", selected)
 	}
 }

@@ -1,6 +1,13 @@
 ---
 name: telegram_rich_posting
 description: Write Telegram posts with strong visual hierarchy using safe Telegram HTML, concise hooks, short sections, and a clear CTA.
+triggers:
+  - telegram
+  - channel
+  - group
+  - html
+  - parse mode
+  - telegram post
 ---
 
 When the target channel is Telegram, prefer posts that feel native to Telegram instead of flat text.

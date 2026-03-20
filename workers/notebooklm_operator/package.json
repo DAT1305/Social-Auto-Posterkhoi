@@ -1,0 +1,13 @@
+{
+  "name": "social-auto-poster-notebooklm-operator",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "HTTP bridge for NotebookLM MCP used by Social Auto Poster.",
+  "scripts": {
+    "start": "node main.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.18.1"
+  }
+}

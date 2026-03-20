@@ -8,6 +8,7 @@ import (
 
 	"autocontentuploadai/internal/domain"
 	"autocontentuploadai/internal/publisher"
+	"autocontentuploadai/internal/recurrence"
 	"autocontentuploadai/internal/store"
 
 	"github.com/google/uuid"
@@ -57,6 +58,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 }
 
 func (s *Scheduler) RunOnce(ctx context.Context) error {
+	if err := s.expandRecurringRules(ctx); err != nil {
+		return err
+	}
 	lockToken := uuid.NewString()
 	bundles, err := s.store.AcquireDueJobs(ctx, s.now(), s.batchSize, lockToken)
 	if err != nil {
@@ -68,6 +72,49 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (s *Scheduler) expandRecurringRules(ctx context.Context) error {
+	lockToken := uuid.NewString()
+	rules, err := s.store.AcquireDueRecurringRules(ctx, s.now(), s.batchSize, lockToken)
+	if err != nil {
+		return err
+	}
+	for _, rule := range rules {
+		if err := s.materializeRecurringRule(ctx, rule); err != nil {
+			s.logger.Error("failed to materialize recurring rule", "rule_id", rule.ID, "error", err)
+			_ = s.store.ReleaseRecurringRule(ctx, rule.ID, rule.LockToken, err.Error())
+		}
+	}
+	return nil
+}
+
+func (s *Scheduler) materializeRecurringRule(ctx context.Context, rule domain.RecurringRule) error {
+	nextRunAt, err := recurrence.Next(rule.CronExpr, rule.Timezone, s.now())
+	if err != nil {
+		return err
+	}
+	metadata := map[string]any{
+		"recurring_rule_id":   rule.ID,
+		"recurring_rule_name": rule.Name,
+		"cron_expr":           rule.CronExpr,
+		"rule_timezone":       rule.Timezone,
+	}
+	for key, value := range rule.Metadata {
+		metadata[key] = value
+	}
+	post := domain.ScheduledPost{
+		WorkspaceID: rule.WorkspaceID,
+		Source:      "recurring_rule",
+		Status:      domain.PostStatusScheduled,
+		Title:       rule.Title,
+		Body:        rule.Body,
+		ImageURLs:   rule.ImageURLs,
+		Metadata:    metadata,
+		ScheduledAt: s.now().UTC(),
+	}
+	_, _, err = s.store.MaterializeRecurringRule(ctx, rule, nextRunAt, post)
+	return err
 }
 
 func (s *Scheduler) processBundle(ctx context.Context, bundle domain.JobBundle) error {

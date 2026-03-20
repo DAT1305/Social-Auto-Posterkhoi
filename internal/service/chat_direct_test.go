@@ -49,7 +49,7 @@ func TestChatDirectMembershipCheckUsesDialogsNotResolveAsJoined(t *testing.T) {
 		workspace: domain.Workspace{ID: "ws_1", Name: "default", Timezone: "Asia/Ho_Chi_Minh"},
 	}
 
-	svc := NewAdminService(st, nil, telegramops.New(operator.URL, "ops-key", 5*time.Second), nil, nil, "default", "Asia/Ho_Chi_Minh", 2*time.Minute)
+	svc := NewAdminService(st, nil, telegramops.New(operator.URL, "ops-key", 5*time.Second), nil, nil, nil, "default", "Asia/Ho_Chi_Minh", 2*time.Minute)
 	result, err := svc.Chat(context.Background(), "7092158902", "em da truy cap vao group https://t.me/vpesportsru chua", "")
 	if err != nil {
 		t.Fatalf("Chat returned error: %v", err)
@@ -117,7 +117,7 @@ func TestChatDirectLatestAutoJoinsFromLastRef(t *testing.T) {
 		workspace: domain.Workspace{ID: "ws_1", Name: "default", Timezone: "Asia/Ho_Chi_Minh"},
 	}
 
-	svc := NewAdminService(st, nil, telegramops.New(operator.URL, "ops-key", 5*time.Second), nil, nil, "default", "Asia/Ho_Chi_Minh", 2*time.Minute)
+	svc := NewAdminService(st, nil, telegramops.New(operator.URL, "ops-key", 5*time.Second), nil, nil, nil, "default", "Asia/Ho_Chi_Minh", 2*time.Minute)
 	result, err := svc.Chat(context.Background(), "7092158902", "em vao doc bai moi nhat xem no ve gi di", "@vpesportsru")
 	if err != nil {
 		t.Fatalf("Chat returned error: %v", err)

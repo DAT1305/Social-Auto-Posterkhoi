@@ -102,6 +102,19 @@ func (f *fakeStore) ListActiveChannels(context.Context, string) ([]domain.Channe
 func (f *fakeStore) GetChannel(context.Context, string) (domain.Channel, error) {
 	return domain.Channel{}, nil
 }
+func (f *fakeStore) CreateRecurringRule(context.Context, domain.RecurringRule, []string) (domain.RecurringRule, error) {
+	return domain.RecurringRule{}, nil
+}
+func (f *fakeStore) ListRecurringRules(context.Context, string) ([]domain.RecurringRule, error) {
+	return nil, nil
+}
+func (f *fakeStore) AcquireDueRecurringRules(context.Context, time.Time, int, string) ([]domain.RecurringRule, error) {
+	return nil, nil
+}
+func (f *fakeStore) MaterializeRecurringRule(context.Context, domain.RecurringRule, time.Time, domain.ScheduledPost) (domain.ScheduledPost, []domain.PublishJob, error) {
+	return domain.ScheduledPost{}, nil, nil
+}
+func (f *fakeStore) ReleaseRecurringRule(context.Context, string, string, string) error { return nil }
 func (f *fakeStore) CreateScheduledPost(context.Context, domain.ScheduledPost, []string) (domain.ScheduledPost, []domain.PublishJob, error) {
 	return domain.ScheduledPost{}, nil, nil
 }

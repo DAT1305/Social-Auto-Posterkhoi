@@ -25,6 +25,11 @@ type Store interface {
 	ListChannels(context.Context, string) ([]domain.Channel, error)
 	ListActiveChannels(context.Context, string) ([]domain.Channel, error)
 	GetChannel(context.Context, string) (domain.Channel, error)
+	CreateRecurringRule(context.Context, domain.RecurringRule, []string) (domain.RecurringRule, error)
+	ListRecurringRules(context.Context, string) ([]domain.RecurringRule, error)
+	AcquireDueRecurringRules(context.Context, time.Time, int, string) ([]domain.RecurringRule, error)
+	MaterializeRecurringRule(context.Context, domain.RecurringRule, time.Time, domain.ScheduledPost) (domain.ScheduledPost, []domain.PublishJob, error)
+	ReleaseRecurringRule(context.Context, string, string, string) error
 	CreateScheduledPost(context.Context, domain.ScheduledPost, []string) (domain.ScheduledPost, []domain.PublishJob, error)
 	ListScheduledPosts(context.Context, string, int) ([]domain.ScheduledPost, error)
 	ListPendingJobs(context.Context, string, int) ([]domain.PublishJob, error)
@@ -188,6 +193,246 @@ func (s *PostgresStore) GetChannel(ctx context.Context, channelID string) (domai
 	query := `SELECT id, workspace_id, kind, name, external_id, status, config, created_at, updated_at FROM channels WHERE id = $1`
 	row := s.db.QueryRowContext(ctx, query, channelID)
 	return scanChannel(row)
+}
+
+func (s *PostgresStore) CreateRecurringRule(ctx context.Context, rule domain.RecurringRule, targetChannelIDs []string) (domain.RecurringRule, error) {
+	if rule.ID == "" {
+		rule.ID = uuid.NewString()
+	}
+	if rule.Status == "" {
+		rule.Status = domain.RecurringRuleStatusActive
+	}
+	imageJSON, err := toJSON(rule.ImageURLs)
+	if err != nil {
+		return domain.RecurringRule{}, err
+	}
+	metaJSON, err := toJSON(rule.Metadata)
+	if err != nil {
+		return domain.RecurringRule{}, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.RecurringRule{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `
+		INSERT INTO recurring_rules (id, workspace_id, name, cron_expr, timezone, status, title, body, image_urls, metadata, next_run_at, last_run_at, last_error, lock_token)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '')
+		RETURNING id, workspace_id, name, cron_expr, timezone, status, title, body, image_urls, metadata, next_run_at, last_run_at, last_error, locked_at, lock_token, created_at, updated_at
+	`, rule.ID, rule.WorkspaceID, rule.Name, rule.CronExpr, rule.Timezone, rule.Status, rule.Title, rule.Body, imageJSON, metaJSON, rule.NextRunAt, rule.LastRunAt, rule.LastError)
+	created, err := scanRecurringRule(row)
+	if err != nil {
+		return domain.RecurringRule{}, err
+	}
+
+	for _, channelID := range targetChannelIDs {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO recurring_rule_targets (rule_id, channel_id) VALUES ($1, $2)`, created.ID, channelID); err != nil {
+			return domain.RecurringRule{}, err
+		}
+		created.TargetChannelIDs = append(created.TargetChannelIDs, channelID)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return domain.RecurringRule{}, err
+	}
+	return created, nil
+}
+
+func (s *PostgresStore) ListRecurringRules(ctx context.Context, workspaceID string) ([]domain.RecurringRule, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, workspace_id, name, cron_expr, timezone, status, title, body, image_urls, metadata, next_run_at, last_run_at, last_error, locked_at, lock_token, created_at, updated_at
+		FROM recurring_rules
+		WHERE workspace_id = $1
+		ORDER BY created_at DESC
+	`, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var rules []domain.RecurringRule
+	for rows.Next() {
+		rule, err := scanRecurringRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		targets, err := s.listRecurringRuleTargets(ctx, rule.ID)
+		if err != nil {
+			return nil, err
+		}
+		rule.TargetChannelIDs = targets
+		rules = append(rules, rule)
+	}
+	return rules, rows.Err()
+}
+
+func (s *PostgresStore) AcquireDueRecurringRules(ctx context.Context, now time.Time, batchSize int, lockToken string) ([]domain.RecurringRule, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id
+		FROM recurring_rules
+		WHERE status = 'active'
+		  AND next_run_at <= $1
+		  AND (locked_at IS NULL OR locked_at < $2)
+		ORDER BY next_run_at ASC
+		LIMIT $3
+		FOR UPDATE SKIP LOCKED
+	`, now, now.Add(-5*time.Minute), batchSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE recurring_rules
+			SET locked_at = $2, lock_token = $3, updated_at = NOW()
+			WHERE id = $1
+		`, id, now, lockToken); err != nil {
+			return nil, err
+		}
+	}
+
+	bundleRows, err := tx.QueryContext(ctx, `
+		SELECT id, workspace_id, name, cron_expr, timezone, status, title, body, image_urls, metadata, next_run_at, last_run_at, last_error, locked_at, lock_token, created_at, updated_at
+		FROM recurring_rules
+		WHERE lock_token = $1
+		ORDER BY next_run_at ASC
+	`, lockToken)
+	if err != nil {
+		return nil, err
+	}
+
+	var rules []domain.RecurringRule
+	for bundleRows.Next() {
+		rule, err := scanRecurringRule(bundleRows)
+		if err != nil {
+			_ = bundleRows.Close()
+			return nil, err
+		}
+		rules = append(rules, rule)
+	}
+	if err := bundleRows.Err(); err != nil {
+		_ = bundleRows.Close()
+		return nil, err
+	}
+	if err := bundleRows.Close(); err != nil {
+		return nil, err
+	}
+
+	for idx := range rules {
+		targets, err := s.listRecurringRuleTargetsTx(ctx, tx, rules[idx].ID)
+		if err != nil {
+			return nil, err
+		}
+		rules[idx].TargetChannelIDs = targets
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return rules, nil
+}
+
+func (s *PostgresStore) MaterializeRecurringRule(ctx context.Context, rule domain.RecurringRule, nextRunAt time.Time, post domain.ScheduledPost) (domain.ScheduledPost, []domain.PublishJob, error) {
+	if post.ID == "" {
+		post.ID = uuid.NewString()
+	}
+	if post.Status == "" {
+		post.Status = domain.PostStatusScheduled
+	}
+	imageJSON, err := toJSON(post.ImageURLs)
+	if err != nil {
+		return domain.ScheduledPost{}, nil, err
+	}
+	metaJSON, err := toJSON(post.Metadata)
+	if err != nil {
+		return domain.ScheduledPost{}, nil, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.ScheduledPost{}, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `
+		INSERT INTO scheduled_posts (id, workspace_id, source, status, title, body, image_urls, metadata, scheduled_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING id, workspace_id, source, status, title, body, image_urls, metadata, scheduled_at, created_at, updated_at, canceled_at
+	`, post.ID, post.WorkspaceID, post.Source, post.Status, post.Title, post.Body, imageJSON, metaJSON, post.ScheduledAt)
+	createdPost, err := scanScheduledPost(row)
+	if err != nil {
+		return domain.ScheduledPost{}, nil, err
+	}
+
+	jobs := make([]domain.PublishJob, 0, len(rule.TargetChannelIDs))
+	for _, channelID := range rule.TargetChannelIDs {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO post_targets (post_id, channel_id) VALUES ($1, $2)`, createdPost.ID, channelID); err != nil {
+			return domain.ScheduledPost{}, nil, err
+		}
+		job := domain.PublishJob{
+			ID:            uuid.NewString(),
+			PostID:        createdPost.ID,
+			ChannelID:     channelID,
+			Status:        domain.JobStatusPending,
+			Attempts:      0,
+			NextAttemptAt: createdPost.ScheduledAt,
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO publish_jobs (id, post_id, channel_id, status, attempts, next_attempt_at)
+			VALUES ($1, $2, $3, $4, $5, $6)
+		`, job.ID, job.PostID, job.ChannelID, job.Status, job.Attempts, job.NextAttemptAt); err != nil {
+			return domain.ScheduledPost{}, nil, err
+		}
+		jobs = append(jobs, job)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE recurring_rules
+		SET last_run_at = $2, next_run_at = $3, last_error = '', locked_at = NULL, lock_token = '', updated_at = NOW()
+		WHERE id = $1
+	`, rule.ID, createdPost.ScheduledAt, nextRunAt); err != nil {
+		return domain.ScheduledPost{}, nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return domain.ScheduledPost{}, nil, err
+	}
+	return createdPost, jobs, nil
+}
+
+func (s *PostgresStore) ReleaseRecurringRule(ctx context.Context, ruleID, lockToken, lastError string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE recurring_rules
+		SET last_error = $3, locked_at = NULL, lock_token = '', updated_at = NOW()
+		WHERE id = $1 AND lock_token = $2
+	`, ruleID, lockToken, lastError)
+	return err
 }
 
 func (s *PostgresStore) CreateScheduledPost(ctx context.Context, post domain.ScheduledPost, targetChannelIDs []string) (domain.ScheduledPost, []domain.PublishJob, error) {
@@ -683,6 +928,36 @@ func (s *PostgresStore) refreshPostStatusTx(ctx context.Context, tx *sql.Tx, job
 	return err
 }
 
+func (s *PostgresStore) listRecurringRuleTargets(ctx context.Context, ruleID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT channel_id FROM recurring_rule_targets WHERE rule_id = $1 ORDER BY channel_id`, ruleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanRecurringRuleTargets(rows)
+}
+
+func (s *PostgresStore) listRecurringRuleTargetsTx(ctx context.Context, tx *sql.Tx, ruleID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT channel_id FROM recurring_rule_targets WHERE rule_id = $1 ORDER BY channel_id`, ruleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanRecurringRuleTargets(rows)
+}
+
+func scanRecurringRuleTargets(rows *sql.Rows) ([]string, error) {
+	var targets []string
+	for rows.Next() {
+		var channelID string
+		if err := rows.Scan(&channelID); err != nil {
+			return nil, err
+		}
+		targets = append(targets, channelID)
+	}
+	return targets, rows.Err()
+}
+
 func scanWorkspace(scanner interface{ Scan(...any) error }) (domain.Workspace, error) {
 	var item domain.Workspace
 	err := scanner.Scan(&item.ID, &item.Name, &item.Timezone, &item.AutoScheduleEnabled, &item.CreatedAt, &item.UpdatedAt)
@@ -775,6 +1050,40 @@ func scanChatMemory(scanner interface{ Scan(...any) error }) (domain.ChatMemory,
 	}
 	if err := fromJSON(rawPrefs, &item.Preferences); err != nil {
 		return domain.ChatMemory{}, err
+	}
+	return item, nil
+}
+
+func scanRecurringRule(scanner interface{ Scan(...any) error }) (domain.RecurringRule, error) {
+	var item domain.RecurringRule
+	var rawImages, rawMeta []byte
+	err := scanner.Scan(
+		&item.ID,
+		&item.WorkspaceID,
+		&item.Name,
+		&item.CronExpr,
+		&item.Timezone,
+		&item.Status,
+		&item.Title,
+		&item.Body,
+		&rawImages,
+		&rawMeta,
+		&item.NextRunAt,
+		&item.LastRunAt,
+		&item.LastError,
+		&item.LockedAt,
+		&item.LockToken,
+		&item.CreatedAt,
+		&item.UpdatedAt,
+	)
+	if err != nil {
+		return domain.RecurringRule{}, err
+	}
+	if err := fromJSON(rawImages, &item.ImageURLs); err != nil {
+		return domain.RecurringRule{}, err
+	}
+	if err := fromJSON(rawMeta, &item.Metadata); err != nil {
+		return domain.RecurringRule{}, err
 	}
 	return item, nil
 }

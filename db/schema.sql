@@ -123,3 +123,32 @@ CREATE TABLE IF NOT EXISTS chat_memories (
 
 CREATE UNIQUE INDEX IF NOT EXISTS chat_memories_workspace_chat_idx
     ON chat_memories (workspace_id, chat_id);
+
+CREATE TABLE IF NOT EXISTS recurring_rules (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    cron_expr TEXT NOT NULL,
+    timezone TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    image_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    next_run_at TIMESTAMPTZ NOT NULL,
+    last_run_at TIMESTAMPTZ,
+    last_error TEXT NOT NULL DEFAULT '',
+    locked_at TIMESTAMPTZ,
+    lock_token TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS recurring_rule_targets (
+    rule_id UUID NOT NULL REFERENCES recurring_rules(id) ON DELETE CASCADE,
+    channel_id UUID NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    PRIMARY KEY (rule_id, channel_id)
+);
+
+CREATE INDEX IF NOT EXISTS recurring_rules_workspace_next_idx
+    ON recurring_rules (workspace_id, next_run_at);

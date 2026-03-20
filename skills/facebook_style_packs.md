@@ -1,6 +1,12 @@
 ---
 name: facebook_style_packs
 description: Write Facebook Page posts with stronger hooks, cleaner pacing, safer policy language, and a more native social-news rhythm.
+triggers:
+  - facebook
+  - fanpage
+  - page
+  - policy
+  - facebook post
 ---
 
 Choose one style pack per Facebook post.

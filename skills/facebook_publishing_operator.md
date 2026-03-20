@@ -1,6 +1,12 @@
 ---
 name: facebook_publishing_operator
 description: Plan Facebook publishing by verifying configured destinations first, then targeting the exact matching Facebook Page instead of guessing or broadcasting.
+triggers:
+  - facebook
+  - fanpage
+  - page
+  - dang facebook
+  - publish facebook
 ---
 
 Use this when the user wants to publish to Facebook.

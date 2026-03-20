@@ -23,6 +23,10 @@ const (
 	AgentRunStatusRunning   = "running"
 	AgentRunStatusCompleted = "completed"
 	AgentRunStatusFailed    = "failed"
+
+	RecurringRuleStatusActive   = "active"
+	RecurringRuleStatusPaused   = "paused"
+	RecurringRuleStatusDisabled = "disabled"
 )
 
 type Workspace struct {
@@ -126,6 +130,27 @@ type ChatMemory struct {
 	Preferences     map[string]any
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+}
+
+type RecurringRule struct {
+	ID               string
+	WorkspaceID      string
+	Name             string
+	CronExpr         string
+	Timezone         string
+	Status           string
+	Title            string
+	Body             string
+	ImageURLs        []string
+	Metadata         map[string]any
+	TargetChannelIDs []string
+	NextRunAt        time.Time
+	LastRunAt        *time.Time
+	LastError        string
+	LockedAt         *time.Time
+	LockToken        string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 type JobBundle struct {

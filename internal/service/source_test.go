@@ -51,7 +51,7 @@ func TestProcessTelegramSourceMessageDedupesAndSchedules(t *testing.T) {
 		},
 	}
 
-	svc := NewAdminService(st, agent.NewClient(agentServer.URL, "key", "model", 5*time.Second, ""), nil, nil, nil, "default", "Asia/Ho_Chi_Minh", 2*time.Minute)
+	svc := NewAdminService(st, agent.NewClient(agentServer.URL, "key", "model", 5*time.Second, ""), nil, nil, nil, nil, "default", "Asia/Ho_Chi_Minh", 2*time.Minute)
 	svc.defaultScheduleNow = func() time.Time {
 		return time.Date(2026, 3, 18, 12, 0, 0, 0, time.UTC)
 	}
@@ -132,6 +132,21 @@ func (s *sourceTestStore) ListActiveChannels(context.Context, string) ([]domain.
 }
 func (s *sourceTestStore) GetChannel(_ context.Context, channelID string) (domain.Channel, error) {
 	return s.channels[channelID], nil
+}
+func (s *sourceTestStore) CreateRecurringRule(context.Context, domain.RecurringRule, []string) (domain.RecurringRule, error) {
+	return domain.RecurringRule{}, nil
+}
+func (s *sourceTestStore) ListRecurringRules(context.Context, string) ([]domain.RecurringRule, error) {
+	return nil, nil
+}
+func (s *sourceTestStore) AcquireDueRecurringRules(context.Context, time.Time, int, string) ([]domain.RecurringRule, error) {
+	return nil, nil
+}
+func (s *sourceTestStore) MaterializeRecurringRule(context.Context, domain.RecurringRule, time.Time, domain.ScheduledPost) (domain.ScheduledPost, []domain.PublishJob, error) {
+	return domain.ScheduledPost{}, nil, nil
+}
+func (s *sourceTestStore) ReleaseRecurringRule(context.Context, string, string, string) error {
+	return nil
 }
 func (s *sourceTestStore) CreateScheduledPost(_ context.Context, post domain.ScheduledPost, targetIDs []string) (domain.ScheduledPost, []domain.PublishJob, error) {
 	s.createdPost = post

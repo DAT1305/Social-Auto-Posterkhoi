@@ -24,6 +24,8 @@ type Config struct {
 	AgentModel               string
 	AgentTimeout             time.Duration
 	AgentSkillsDir           string
+	AgentUserSkillsDir       string
+	AgentGuidePath           string
 	FacebookGraphBaseURL     string
 	FacebookAutomationURL    string
 	FacebookAutomationAPIKey string
@@ -32,6 +34,8 @@ type Config struct {
 	TelegramOpsAPIKey        string
 	WebOperatorBaseURL       string
 	WebOperatorAPIKey        string
+	NotebookLMBaseURL        string
+	NotebookLMAPIKey         string
 	PublisherHTTPTimeout     time.Duration
 	SchedulerPollInterval    time.Duration
 	SchedulerBatchSize       int
@@ -54,6 +58,8 @@ func Load() (Config, error) {
 		AgentAPIKey:              os.Getenv("AGENT_API_KEY"),
 		AgentModel:               getEnv("AGENT_MODEL", "gpt-4.1-mini"),
 		AgentSkillsDir:           getEnv("AGENT_SKILLS_DIR", "skills"),
+		AgentUserSkillsDir:       getEnv("AGENT_USER_SKILLS_DIR", "user_skills"),
+		AgentGuidePath:           getEnv("AGENT_GUIDE_PATH", ""),
 		FacebookGraphBaseURL:     getEnv("FACEBOOK_GRAPH_BASE_URL", "https://graph.facebook.com/v22.0"),
 		FacebookAutomationURL:    getEnv("FACEBOOK_AUTOMATION_BASE_URL", "http://127.0.0.1:8099"),
 		FacebookAutomationAPIKey: os.Getenv("FACEBOOK_AUTOMATION_API_KEY"),
@@ -62,6 +68,8 @@ func Load() (Config, error) {
 		TelegramOpsAPIKey:        getEnv("TELEGRAM_OPS_API_KEY", ""),
 		WebOperatorBaseURL:       getEnv("WEB_OPERATOR_BASE_URL", ""),
 		WebOperatorAPIKey:        getEnv("WEB_OPERATOR_API_KEY", ""),
+		NotebookLMBaseURL:        getEnv("NOTEBOOKLM_OPERATOR_BASE_URL", ""),
+		NotebookLMAPIKey:         getEnv("NOTEBOOKLM_OPERATOR_API_KEY", ""),
 	}
 
 	var err error

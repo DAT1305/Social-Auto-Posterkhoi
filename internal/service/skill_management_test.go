@@ -29,7 +29,7 @@ Use this skill to install project skills.`
 	}
 
 	client := agent.NewClient("http://example.com", "key", "model", time.Second, projectDir)
-	svc := NewAdminService(nil, client, nil, nil, nil, "default", "UTC", time.Minute)
+	svc := NewAdminService(nil, client, nil, nil, nil, nil, "default", "UTC", time.Minute)
 	svc.ConfigureSkillDirs(projectDir, systemDir)
 
 	installed, err := svc.InstallSystemSkill(context.Background(), "skill-installer")
@@ -60,7 +60,7 @@ func TestCreateProjectSkillCreatesFolderAndReloadsAgent(t *testing.T) {
 	projectDir := t.TempDir()
 
 	client := agent.NewClient("http://example.com", "key", "model", time.Second, projectDir)
-	svc := NewAdminService(nil, client, nil, nil, nil, "default", "UTC", time.Minute)
+	svc := NewAdminService(nil, client, nil, nil, nil, nil, "default", "UTC", time.Minute)
 	svc.ConfigureSkillDirs(projectDir, "")
 
 	created, err := svc.CreateProjectSkill(context.Background(), "Lead Hunter", "Find lead sources.", "Use this skill to find and organize lead sources.")

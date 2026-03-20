@@ -18,7 +18,7 @@ func TestRememberChatFactPersists(t *testing.T) {
 	st := &sourceTestStore{
 		workspace: domain.Workspace{ID: "ws_1", Name: "default", Timezone: "Asia/Ho_Chi_Minh"},
 	}
-	svc := NewAdminService(st, nil, nil, nil, nil, "default", "Asia/Ho_Chi_Minh", 2*time.Minute)
+	svc := NewAdminService(st, nil, nil, nil, nil, nil, "default", "Asia/Ho_Chi_Minh", 2*time.Minute)
 
 	memory, err := svc.RememberChatFact(context.Background(), "7092158902", "Kenh nay uu tien bai giveaway ngan gon.")
 	if err != nil {
@@ -85,7 +85,7 @@ func TestChatUsesPersistedLastTelegramRef(t *testing.T) {
 		},
 	}
 
-	svc := NewAdminService(st, nil, telegramops.New(operator.URL, "ops-key", 5*time.Second), nil, nil, "default", "Asia/Ho_Chi_Minh", 2*time.Minute)
+	svc := NewAdminService(st, nil, telegramops.New(operator.URL, "ops-key", 5*time.Second), nil, nil, nil, "default", "Asia/Ho_Chi_Minh", 2*time.Minute)
 	result, err := svc.Chat(context.Background(), "7092158902", "lay bai moi nhat", "")
 	if err != nil {
 		t.Fatalf("Chat returned error: %v", err)
@@ -116,7 +116,7 @@ func TestChatAutoRemembersStablePreference(t *testing.T) {
 	st := &sourceTestStore{
 		workspace: domain.Workspace{ID: "ws_1", Name: "default", Timezone: "Asia/Ho_Chi_Minh"},
 	}
-	svc := NewAdminService(st, agent.NewClient(agentServer.URL, "key", "model", 5*time.Second, ""), nil, nil, nil, "default", "Asia/Ho_Chi_Minh", 2*time.Minute)
+	svc := NewAdminService(st, agent.NewClient(agentServer.URL, "key", "model", 5*time.Second, ""), nil, nil, nil, nil, "default", "Asia/Ho_Chi_Minh", 2*time.Minute)
 
 	_, err := svc.Chat(context.Background(), "7092158902", "Tu gio dung be nguyen link va @ cua nguoi khac vao bai Telegram nua.", "")
 	if err != nil {

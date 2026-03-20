@@ -172,6 +172,14 @@ Run the web operator if you want live web or news research:
 go run ./cmd/weboperator
 ```
 
+Run the NotebookLM operator if you want grounded research from NotebookLM through MCP:
+
+```bash
+cd workers/notebooklm_operator
+npm install
+node main.mjs
+```
+
 Run the Telegram source collector if you want to mirror public Telegram channels or groups:
 
 ```bash
@@ -192,6 +200,7 @@ Main config groups:
 - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_POLL_INTERVAL`
 - `TG_*`, `TELEGRAM_OPS_*`, `SOURCE_INGEST_API_KEY`
 - `WEB_OPERATOR_*`
+- `NOTEBOOKLM_OPERATOR_*`, `NOTEBOOKLM_MCP_*`
 - `FACEBOOK_GRAPH_BASE_URL`, `FACEBOOK_PAGE_TOKEN_*`
 - `FACEBOOK_AUTOMATION_*`
 - scheduler and publisher tuning values
@@ -240,6 +249,7 @@ The bot supports natural-language chat, but these fallback commands are also ava
 |   |-- agent/                     Agent client and skills loader
 |   |-- facebookops/               Facebook Page read and comment operations
 |   |-- httpapi/                   Internal ingest APIs
+|   |-- notebooklmops/             NotebookLM MCP operator client
 |   |-- publisher/                 Telegram and Facebook publishers
 |   |-- scheduler/                 Job polling, locking, retries
 |   |-- service/                   Main orchestration and chat logic
@@ -250,6 +260,7 @@ The bot supports natural-language chat, but these fallback commands are also ava
 |-- scripts/dev/                   Local development helpers
 |-- skills/                        Project-level agent skills
 `-- workers/
+    |-- notebooklm_operator/       NotebookLM MCP HTTP bridge
     |-- telegram_operator/         Telethon operator service
     `-- telegram_source_collector/ External Telegram source watcher
 ```
@@ -260,6 +271,7 @@ For a VPS setup, the typical production shape is:
 
 - `autocontentd` under `systemd`
 - `weboperator` under `systemd`
+- `notebooklm_operator` under `systemd` if you want NotebookLM-backed grounded research
 - `telegram_operator` under `systemd`
 - `telegram_source_collector` under `systemd` if you need Telegram source tracking
 - PostgreSQL locally or on a managed instance
@@ -270,7 +282,6 @@ For Facebook profile posting, deploy a separate browser automation bridge and po
 
 - richer media reposting for Telegram source mirrors
 - stronger Facebook source ingestion beyond publish and comment flows
-- MCP-compatible tool server layer
 - repeat schedules with cron-style expressions
 - Docker and Compose deployment presets
 - multi-workspace admin dashboard

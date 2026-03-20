@@ -17,14 +17,18 @@ import (
 )
 
 type Client struct {
-	baseURL     string
-	apiKey      string
-	model       string
-	httpClient  *http.Client
-	now         func() time.Time
-	skillsDir   string
-	skillsMu    sync.RWMutex
-	extraSkills []skill
+	baseURL         string
+	apiKey          string
+	model           string
+	httpClient      *http.Client
+	now             func() time.Time
+	systemSkillsDir string
+	userSkillsDir   string
+	agentsGuidePath string
+	skillsMu        sync.RWMutex
+	systemSkills    []skill
+	userSkills      []skill
+	agentsGuide     string
 }
 
 type SkillInfo struct {
@@ -48,7 +52,7 @@ type RunToolChatOptions struct {
 	OnFinalDelta func(string) error
 }
 
-func NewClient(baseURL, apiKey, model string, timeout time.Duration, skillsDir string) *Client {
+func NewClient(baseURL, apiKey, model string, timeout time.Duration, systemSkillsDir string) *Client {
 	client := &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		apiKey:  apiKey,
@@ -56,17 +60,25 @@ func NewClient(baseURL, apiKey, model string, timeout time.Duration, skillsDir s
 		httpClient: &http.Client{
 			Timeout: timeout,
 		},
-		now:       time.Now,
-		skillsDir: strings.TrimSpace(skillsDir),
+		now:             time.Now,
+		systemSkillsDir: strings.TrimSpace(systemSkillsDir),
 	}
 	client.ReloadSkills()
 	return client
 }
 
+func (c *Client) ConfigurePromptSources(userSkillsDir, agentsGuidePath string) {
+	c.skillsMu.Lock()
+	defer c.skillsMu.Unlock()
+	c.userSkillsDir = strings.TrimSpace(userSkillsDir)
+	c.agentsGuidePath = strings.TrimSpace(agentsGuidePath)
+}
+
 func (c *Client) LoadedSkills() []SkillInfo {
-	extraSkills := c.snapshotSkills()
+	systemSkills, userSkills, _ := c.snapshotPromptAssets()
 	combined := append([]skill{}, defaultSkills...)
-	combined = append(combined, extraSkills...)
+	combined = append(combined, systemSkills...)
+	combined = append(combined, userSkills...)
 	out := make([]SkillInfo, 0, len(combined))
 	for _, item := range combined {
 		out = append(out, SkillInfo{
@@ -80,20 +92,60 @@ func (c *Client) LoadedSkills() []SkillInfo {
 func (c *Client) ReloadSkills() {
 	c.skillsMu.Lock()
 	defer c.skillsMu.Unlock()
-	c.extraSkills = loadSkillsFromDir(c.skillsDir)
+	c.systemSkills = loadSkillsFromDir(c.systemSkillsDir, "system")
+	c.userSkills = loadSkillsFromDir(c.userSkillsDir, "user")
+	c.agentsGuide = loadAgentsGuide(c.agentsGuidePath)
 }
 
-func (c *Client) snapshotSkills() []skill {
+func (c *Client) snapshotPromptAssets() ([]skill, []skill, string) {
 	c.skillsMu.RLock()
 	defer c.skillsMu.RUnlock()
-	return append([]skill{}, c.extraSkills...)
+	return append([]skill{}, c.systemSkills...), append([]skill{}, c.userSkills...), c.agentsGuide
+}
+
+func (c *Client) PromptContext(userPrompt string) (string, []SkillInfo, []SkillInfo) {
+	systemSkills, userSkills, agentsGuide := c.snapshotPromptAssets()
+	selectedSystemSkills, selectedUserSkills := selectRelevantSkills(systemSkills, userSkills, userPrompt)
+	toInfo := func(items []skill) []SkillInfo {
+		out := make([]SkillInfo, 0, len(items))
+		for _, item := range items {
+			out = append(out, SkillInfo{Name: item.Name, Description: item.Description})
+		}
+		return out
+	}
+	return agentsGuide, toInfo(selectedSystemSkills), toInfo(selectedUserSkills)
+}
+
+func (c *Client) PromptSkillInstructions(userPrompt string) (string, string, string) {
+	systemSkills, userSkills, agentsGuide := c.snapshotPromptAssets()
+	selectedSystemSkills, selectedUserSkills := selectRelevantSkills(systemSkills, userSkills, userPrompt)
+	return agentsGuide, renderSkillInstructionBlock("System skills", selectedSystemSkills), renderSkillInstructionBlock("User skills", selectedUserSkills)
+}
+
+func renderSkillInstructionBlock(title string, skills []skill) string {
+	if len(skills) == 0 {
+		return ""
+	}
+	lines := []string{title + ":"}
+	for _, item := range skills {
+		lines = append(lines, "- "+item.Name+": "+item.Description)
+	}
+	lines = append(lines, "")
+	for _, item := range skills {
+		if strings.TrimSpace(item.Instructions) == "" {
+			continue
+		}
+		lines = append(lines, "["+item.Name+"]", item.Instructions)
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
 func (c *Client) GeneratePlan(ctx context.Context, workspace domain.Workspace, channels []domain.Channel, brief string) (domain.PostPlan, map[string]any, error) {
-	extraSkills := c.snapshotSkills()
+	systemSkills, userSkills, agentsGuide := c.snapshotPromptAssets()
+	selectedSystemSkills, selectedUserSkills := selectRelevantSkills(systemSkills, userSkills, brief)
 	content, metadata, err := c.RunToolChat(
 		ctx,
-		buildSystemPrompt(workspace.Timezone, extraSkills),
+		buildSystemPrompt(workspace.Timezone, agentsGuide, brief, selectedSystemSkills, selectedUserSkills),
 		fmt.Sprintf("Workspace: %s\nTimezone: %s\nBrief: %s", workspace.Name, workspace.Timezone, brief),
 		[]ToolSpec{
 			{

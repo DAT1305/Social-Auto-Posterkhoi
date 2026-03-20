@@ -1,6 +1,13 @@
 ---
 name: cross_platform_source_routing
 description: Track Telegram source chats and route rewritten posts into the exact configured destination channel or Facebook Page.
+triggers:
+  - track
+  - theo doi
+  - source
+  - mirror
+  - repost
+  - route
 ---
 
 Use this when the user wants to watch a Telegram source and automatically repost new content somewhere else.

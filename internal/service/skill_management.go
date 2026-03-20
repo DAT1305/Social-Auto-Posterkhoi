@@ -22,6 +22,10 @@ type ManagedSkill struct {
 func (s *AdminService) ConfigureSkillDirs(projectDir, systemDir string) {
 	s.projectSkillsDir = strings.TrimSpace(projectDir)
 	s.systemSkillsDir = strings.TrimSpace(systemDir)
+	if s.agent != nil {
+		s.agent.ConfigurePromptSources(s.projectSkillsDir, "")
+		s.agent.ReloadSkills()
+	}
 }
 
 func (s *AdminService) ListSystemSkills(context.Context) ([]ManagedSkill, error) {
