@@ -1,0 +1,22 @@
+.env
+.env.local
+.env.*
+!.env.example
+.runtime/
+bin/
+dist/
+coverage.out
+secrets/
+
+# Telegram local account/session artifacts
+*.session
+*.session-journal
+*_tdata/
+*_tdata.zip
+222990783 (1).json
+
+# Local database and OS clutter
+*.db
+*.sqlite
+Thumbs.db
+Desktop.ini

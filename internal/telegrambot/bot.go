@@ -1,0 +1,687 @@
+package telegrambot
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"autocontentuploadai/internal/domain"
+	"autocontentuploadai/internal/service"
+)
+
+type Bot struct {
+	token                 string
+	admin                 *service.AdminService
+	httpClient            *http.Client
+	pollInterval          time.Duration
+	offset                int64
+	lastTelegramRefByChat map[string]string
+}
+
+type updatePayload struct {
+	Result []telegramUpdate `json:"result"`
+}
+
+type telegramUpdate struct {
+	UpdateID     int64               `json:"update_id"`
+	Message      *telegramMessage    `json:"message,omitempty"`
+	ChannelPost  *telegramMessage    `json:"channel_post,omitempty"`
+	MyChatMember *telegramChatMember `json:"my_chat_member,omitempty"`
+	ChatMember   *telegramChatMember `json:"chat_member,omitempty"`
+}
+
+type telegramMessage struct {
+	MessageID int64           `json:"message_id"`
+	Text      string          `json:"text"`
+	Caption   string          `json:"caption"`
+	Photo     []telegramPhoto `json:"photo"`
+	Chat      telegramChat    `json:"chat"`
+}
+
+type telegramPhoto struct {
+	FileID string `json:"file_id"`
+}
+
+type telegramChatMember struct {
+	Chat          telegramChat `json:"chat"`
+	OldChatMember struct {
+		Status string `json:"status"`
+	} `json:"old_chat_member"`
+	NewChatMember struct {
+		Status string `json:"status"`
+	} `json:"new_chat_member"`
+}
+
+type telegramChat struct {
+	ID        int64  `json:"id"`
+	Type      string `json:"type"`
+	Title     string `json:"title"`
+	Username  string `json:"username"`
+	FirstName string `json:"first_name"`
+}
+
+type telegramAPIResponse struct {
+	OK     bool `json:"ok"`
+	Result struct {
+		MessageID int64 `json:"message_id"`
+	} `json:"result"`
+}
+
+func New(token string, admin *service.AdminService, pollInterval time.Duration) *Bot {
+	return &Bot{
+		token:        token,
+		admin:        admin,
+		pollInterval: pollInterval,
+		httpClient: &http.Client{
+			Timeout: 30 * time.Second,
+		},
+		lastTelegramRefByChat: map[string]string{},
+	}
+}
+
+func (b *Bot) Run(ctx context.Context) error {
+	if b.token == "" {
+		return nil
+	}
+
+	ticker := time.NewTicker(b.pollInterval)
+	defer ticker.Stop()
+
+	for {
+		if err := b.pollOnce(ctx); err != nil {
+			return err
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func (b *Bot) pollOnce(ctx context.Context) error {
+	endpoint := fmt.Sprintf("https://api.telegram.org/bot%s/getUpdates?timeout=1&offset=%d", b.token, b.offset)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("telegram getUpdates failed: %s", string(body))
+	}
+
+	var payload updatePayload
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return err
+	}
+
+	for _, update := range payload.Result {
+		b.offset = update.UpdateID + 1
+		switch {
+		case update.Message != nil:
+			chatID := strconv.FormatInt(update.Message.Chat.ID, 10)
+			if err := b.handleMessage(ctx, update.Message.Chat, *update.Message); err != nil {
+				if sendErr := b.sendMessage(ctx, chatID, fmt.Sprintf("Error: %v", err)); sendErr != nil {
+					return sendErr
+				}
+			}
+		case update.ChannelPost != nil:
+			if err := b.handleChannelPost(ctx, update.ChannelPost.Chat, *update.ChannelPost); err != nil {
+				return err
+			}
+		case update.MyChatMember != nil:
+			if err := b.handleChatMemberUpdate(ctx, *update.MyChatMember); err != nil {
+				return err
+			}
+		case update.ChatMember != nil:
+			if err := b.handleChatMemberUpdate(ctx, *update.ChatMember); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (b *Bot) handleChannelPost(ctx context.Context, chat telegramChat, message telegramMessage) error {
+	chatID := strconv.FormatInt(chat.ID, 10)
+	name := preferredChatName(chat)
+	if _, err := b.admin.EnsureTelegramChatConnected(ctx, chatID, name); err != nil {
+		return err
+	}
+	_, err := b.admin.ProcessTelegramSourceMessage(ctx, chatID, name, chat.Type, message.MessageID, messageText(message), extractImageRefs(message))
+	return err
+}
+
+func (b *Bot) handleChatMemberUpdate(ctx context.Context, update telegramChatMember) error {
+	if !isActiveMembership(update.NewChatMember.Status) {
+		return nil
+	}
+
+	chatID := strconv.FormatInt(update.Chat.ID, 10)
+	name := preferredChatName(update.Chat)
+	if _, err := b.admin.EnsureTelegramChatConnected(ctx, chatID, name); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (b *Bot) handleMessage(ctx context.Context, chat telegramChat, message telegramMessage) error {
+	chatID := strconv.FormatInt(chat.ID, 10)
+	text := strings.TrimSpace(messageText(message))
+	if text == "" {
+		if chat.Type != "private" {
+			_, err := b.admin.ProcessTelegramSourceMessage(ctx, chatID, preferredChatName(chat), chat.Type, message.MessageID, "", extractImageRefs(message))
+			return err
+		}
+		return nil
+	}
+
+	fields := strings.Fields(text)
+	command := strings.ToLower(fields[0])
+
+	switch command {
+	case "/start", "/help":
+		return b.sendMessage(ctx, chatID, strings.Join([]string{
+			"Chat mode is enabled. You can ask naturally, for example:",
+			"- hay ket noi chat nay de dang bai",
+			"- len lich bai gioi thieu san pham luc 8h toi",
+			"- mirror kenh -100xxx sang chat nay",
+			"- xem queue",
+			"",
+			"Fallback commands:",
+			"/health",
+			"/workspace",
+			"/skills",
+			"/system_skills",
+			"/skill_installer <skill_name>",
+			"/skill_creator <name> | <description> | <instructions>",
+			"/channels",
+			"/memory",
+			"/remember <text>",
+			"/forget_memory",
+			"/queue",
+			"/schedule <brief>",
+			"/connect_telegram <name> <chat_id>",
+			"/mirror_here <source_chat_id> [rewrite_prompt]",
+			"/mirror_to <source_chat_id> <target_channel_id> [rewrite_prompt]",
+			"/leave_telegram <ref>",
+			"/mirrors",
+			"/connect_facebook_page <name> <target_id> <token_env_key>",
+			"/connect_facebook_group <name> <target_id> <token_env_key>",
+			"/connect_facebook_personal <name> <profile_id>",
+			"/source_to <source_ref> <target_channel_id> [rewrite_prompt]",
+			"/facebook_posts <channel_id> [limit]",
+			"/facebook_comment_latest <channel_id> <message>",
+			"/retry <job_id>",
+			"/cancel <post_id>",
+		}, "\n"))
+	case "/health":
+		if err := b.admin.Health(ctx); err != nil {
+			return b.sendMessage(ctx, chatID, "health: not ready - "+err.Error())
+		}
+		return b.sendMessage(ctx, chatID, "health: ready")
+	case "/workspace":
+		workspace, channels, jobs, err := b.admin.WorkspaceStatus(ctx)
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("workspace=%s timezone=%s channels=%d pending_jobs=%d", workspace.Name, workspace.Timezone, len(channels), len(jobs)))
+	case "/skills":
+		skills := b.admin.AgentSkills()
+		if len(skills) == 0 {
+			return b.sendMessage(ctx, chatID, "no agent skills loaded")
+		}
+		lines := []string{"loaded skills:"}
+		for _, item := range skills {
+			lines = append(lines, fmt.Sprintf("- %s: %s", item.Name, item.Description))
+		}
+		return b.sendMessage(ctx, chatID, strings.Join(lines, "\n"))
+	case "/system_skills":
+		skills, err := b.admin.ListSystemSkills(ctx)
+		if err != nil {
+			return err
+		}
+		if len(skills) == 0 {
+			return b.sendMessage(ctx, chatID, "no system skills available")
+		}
+		lines := []string{"system skills:"}
+		for _, item := range skills {
+			lines = append(lines, fmt.Sprintf("- %s: %s", item.Name, item.Description))
+		}
+		return b.sendMessage(ctx, chatID, strings.Join(lines, "\n"))
+	case "/skill_installer":
+		if len(fields) != 2 {
+			return b.sendMessage(ctx, chatID, "usage: /skill_installer <skill_name>")
+		}
+		skillInfo, err := b.admin.InstallSystemSkill(ctx, fields[1])
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("installed skill %s into %s", skillInfo.Name, skillInfo.TargetPath))
+	case "/skill_creator":
+		name, description, instructions, err := splitSkillCreatorArgs(text)
+		if err != nil {
+			return b.sendMessage(ctx, chatID, "usage: /skill_creator <name> | <description> | <instructions>")
+		}
+		skillInfo, err := b.admin.CreateProjectSkill(ctx, name, description, instructions)
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("created skill %s at %s", skillInfo.Name, skillInfo.TargetPath))
+	case "/channels":
+		workspace, channels, _, err := b.admin.WorkspaceStatus(ctx)
+		if err != nil {
+			return err
+		}
+		lines := []string{fmt.Sprintf("channels for %s:", workspace.Name)}
+		for _, channel := range channels {
+			lines = append(lines, fmt.Sprintf("%s %s %s %s", channel.ID, channel.Kind, channel.Name, channel.ExternalID))
+		}
+		return b.sendMessage(ctx, chatID, strings.Join(lines, "\n"))
+	case "/memory":
+		memory, err := b.admin.GetChatMemory(ctx, chatID)
+		if err != nil {
+			return err
+		}
+		reply := "Hiện chưa có memory dài hạn nào được lưu cho chat này."
+		if rendered := renderMemory(memory); rendered != "" {
+			reply = rendered
+		}
+		return b.sendMessage(ctx, chatID, reply)
+	case "/remember":
+		if len(fields) < 2 {
+			return b.sendMessage(ctx, chatID, "usage: /remember <text>")
+		}
+		fact := strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
+		memory, err := b.admin.RememberChatFact(ctx, chatID, fact)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(memory.LastTelegramRef) != "" {
+			b.lastTelegramRefByChat[chatID] = strings.TrimSpace(memory.LastTelegramRef)
+		}
+		return b.sendMessage(ctx, chatID, "Da nho dai han: "+fact)
+	case "/forget_memory":
+		delete(b.lastTelegramRefByChat, chatID)
+		if err := b.admin.ClearChatMemory(ctx, chatID); err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, "Da xoa memory dai han cua chat nay.")
+	case "/queue":
+		posts, err := b.admin.Queue(ctx, 10)
+		if err != nil {
+			return err
+		}
+		if len(posts) == 0 {
+			return b.sendMessage(ctx, chatID, "queue is empty")
+		}
+		lines := []string{"scheduled posts:"}
+		for _, post := range posts {
+			lines = append(lines, fmt.Sprintf("%s %s %s", post.ID, post.Status, post.ScheduledAt.Format(time.RFC3339)))
+		}
+		return b.sendMessage(ctx, chatID, strings.Join(lines, "\n"))
+	case "/schedule":
+		if len(fields) < 2 {
+			return b.sendMessage(ctx, chatID, "usage: /schedule <brief>")
+		}
+		brief := strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
+		post, jobs, err := b.admin.ScheduleBrief(ctx, brief)
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("scheduled post %s at %s for %d channels", post.ID, post.ScheduledAt.Format(time.RFC3339), len(jobs)))
+	case "/connect_telegram":
+		if len(fields) != 3 {
+			return b.sendMessage(ctx, chatID, "usage: /connect_telegram <name> <chat_id>")
+		}
+		channel, err := b.admin.ConnectTelegramChannel(ctx, fields[1], fields[2])
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("connected telegram channel %s (%s)", channel.Name, channel.ID))
+	case "/mirror_here":
+		if len(fields) < 2 {
+			return b.sendMessage(ctx, chatID, "usage: /mirror_here <source_chat_id> [rewrite_prompt]")
+		}
+		targetChannel, err := b.admin.EnsureTelegramChatConnected(ctx, chatID, preferredChatName(chat))
+		if err != nil {
+			return err
+		}
+		rewritePrompt := strings.TrimSpace(strings.TrimPrefix(text, fields[0]+" "+fields[1]))
+		rule, err := b.admin.CreateMirrorRule(ctx, fields[1], "", chat.Type, targetChannel.ID, rewritePrompt)
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("mirror rule active: source=%s -> target=%s", rule.SourceChatID, targetChannel.Name))
+	case "/mirror_to":
+		if len(fields) < 3 {
+			return b.sendMessage(ctx, chatID, "usage: /mirror_to <source_chat_id> <target_channel_id> [rewrite_prompt]")
+		}
+		rewritePrompt := strings.TrimSpace(strings.TrimPrefix(text, fields[0]+" "+fields[1]+" "+fields[2]))
+		rule, err := b.admin.CreateMirrorRule(ctx, fields[1], "", "telegram", fields[2], rewritePrompt)
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("mirror rule active: source=%s -> target=%s", rule.SourceChatID, rule.TargetChannelID))
+	case "/mirrors":
+		rules, err := b.admin.ListMirrorRules(ctx)
+		if err != nil {
+			return err
+		}
+		if len(rules) == 0 {
+			return b.sendMessage(ctx, chatID, "no mirror rules")
+		}
+		lines := []string{"mirror rules:"}
+		for _, rule := range rules {
+			lines = append(lines, fmt.Sprintf("%s -> %s enabled=%t", rule.SourceChatID, rule.TargetChannelID, rule.Enabled))
+		}
+		return b.sendMessage(ctx, chatID, strings.Join(lines, "\n"))
+	case "/leave_telegram":
+		if len(fields) != 2 {
+			return b.sendMessage(ctx, chatID, "usage: /leave_telegram <ref>")
+		}
+		result, err := b.admin.Chat(ctx, chatID, "roi khoi kenh/group "+fields[1], b.lastTelegramRefByChat[chatID])
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(result.LastTelegramRef) != "" {
+			b.lastTelegramRefByChat[chatID] = strings.TrimSpace(result.LastTelegramRef)
+		}
+		return b.sendMessage(ctx, chatID, strings.TrimSpace(result.Reply))
+	case "/connect_facebook_page":
+		if len(fields) != 4 {
+			return b.sendMessage(ctx, chatID, "usage: /connect_facebook_page <name> <target_id> <token_env_key>")
+		}
+		channel, err := b.admin.ConnectFacebookPage(ctx, fields[1], fields[2], fields[3])
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("connected facebook page %s (%s)", channel.Name, channel.ID))
+	case "/connect_facebook_group":
+		if len(fields) != 4 {
+			return b.sendMessage(ctx, chatID, "usage: /connect_facebook_group <name> <target_id> <token_env_key>")
+		}
+		channel, err := b.admin.ConnectFacebookGroup(ctx, fields[1], fields[2], fields[3])
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("connected facebook group %s (%s)", channel.Name, channel.ID))
+	case "/connect_facebook_personal":
+		if len(fields) != 3 {
+			return b.sendMessage(ctx, chatID, "usage: /connect_facebook_personal <name> <profile_id>")
+		}
+		channel, err := b.admin.ConnectFacebookPersonal(ctx, fields[1], fields[2])
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("connected facebook personal %s (%s)", channel.Name, channel.ID))
+	case "/source_to":
+		if len(fields) < 3 {
+			return b.sendMessage(ctx, chatID, "usage: /source_to <source_ref> <target_channel_id> [rewrite_prompt]")
+		}
+		rewritePrompt := strings.TrimSpace(strings.TrimPrefix(text, fields[0]+" "+fields[1]+" "+fields[2]))
+		rule, err := b.admin.CreateSourceRuleToChannel(ctx, fields[1], fields[2], rewritePrompt)
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("source rule active: source=%s -> target=%s", rule.SourceChatID, rule.TargetChannelID))
+	case "/facebook_posts":
+		if len(fields) < 2 || len(fields) > 3 {
+			return b.sendMessage(ctx, chatID, "usage: /facebook_posts <channel_id> [limit]")
+		}
+		limit := 5
+		if len(fields) == 3 {
+			if parsed, err := strconv.Atoi(fields[2]); err == nil && parsed > 0 {
+				limit = parsed
+			}
+		}
+		posts, err := b.admin.ListFacebookPagePosts(ctx, fields[1], limit)
+		if err != nil {
+			return err
+		}
+		if len(posts) == 0 {
+			return b.sendMessage(ctx, chatID, "no recent facebook posts")
+		}
+		lines := []string{"facebook page posts:"}
+		for _, post := range posts {
+			snippet := strings.TrimSpace(post.Message)
+			if snippet == "" {
+				snippet = "(no text message)"
+			}
+			if len([]rune(snippet)) > 90 {
+				snippet = string([]rune(snippet)[:90]) + "..."
+			}
+			lines = append(lines, fmt.Sprintf("- %s | %s", post.ID, snippet))
+		}
+		return b.sendMessage(ctx, chatID, strings.Join(lines, "\n"))
+	case "/facebook_comment_latest":
+		if len(fields) < 3 {
+			return b.sendMessage(ctx, chatID, "usage: /facebook_comment_latest <channel_id> <message>")
+		}
+		messageText := strings.TrimSpace(strings.TrimPrefix(text, fields[0]+" "+fields[1]))
+		post, comment, err := b.admin.CommentFacebookPagePost(ctx, fields[1], "", messageText)
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("facebook comment published: post=%s comment=%s", post.ID, comment.ID))
+	case "/retry":
+		if len(fields) != 2 {
+			return b.sendMessage(ctx, chatID, "usage: /retry <job_id>")
+		}
+		if err := b.admin.RetryJob(ctx, fields[1]); err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, "retry queued")
+	case "/cancel":
+		if len(fields) != 2 {
+			return b.sendMessage(ctx, chatID, "usage: /cancel <post_id>")
+		}
+		if err := b.admin.CancelPost(ctx, fields[1]); err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, "post canceled")
+	default:
+		if chat.Type != "private" {
+			_, err := b.admin.ProcessTelegramSourceMessage(ctx, chatID, preferredChatName(chat), chat.Type, message.MessageID, text, extractImageRefs(message))
+			return err
+		}
+		placeholderID, err := b.sendMessageAndGetID(ctx, chatID, "Dang xu ly...")
+		if err != nil {
+			return err
+		}
+		currentReply := ""
+		lastEdited := time.Time{}
+		if strings.TrimSpace(b.lastTelegramRefByChat[chatID]) == "" {
+			if memory, memErr := b.admin.GetChatMemory(ctx, chatID); memErr == nil && strings.TrimSpace(memory.LastTelegramRef) != "" {
+				b.lastTelegramRefByChat[chatID] = strings.TrimSpace(memory.LastTelegramRef)
+			}
+		}
+		result, err := b.admin.ChatStream(ctx, chatID, text, b.lastTelegramRefByChat[chatID], func(delta string) error {
+			currentReply += delta
+			trimmed := clampTelegramText(strings.TrimSpace(currentReply))
+			if trimmed == "" {
+				return nil
+			}
+			if time.Since(lastEdited) < 700*time.Millisecond {
+				return nil
+			}
+			if err := b.editMessage(ctx, chatID, placeholderID, trimmed); err != nil {
+				return nil
+			}
+			lastEdited = time.Now()
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(result.LastTelegramRef) != "" {
+			b.lastTelegramRefByChat[chatID] = strings.TrimSpace(result.LastTelegramRef)
+		}
+		reply := result.Reply
+		if strings.TrimSpace(reply) == "" {
+			reply = "Da xu ly yeu cau Telegram, nhung agent chua tra ve cau tra loi van ban. Thu hoi cu the hon, hoac dung /channels de kiem tra trang thai."
+		}
+		return b.editMessage(ctx, chatID, placeholderID, clampTelegramText(reply))
+	}
+}
+
+func renderMemory(memory domain.ChatMemory) string {
+	lines := make([]string, 0, 1+len(memory.Facts))
+	if strings.TrimSpace(memory.LastTelegramRef) != "" {
+		lines = append(lines, "Last Telegram ref: "+strings.TrimSpace(memory.LastTelegramRef))
+	}
+	if strings.TrimSpace(memory.Notes) != "" {
+		lines = append(lines, "Notes: "+strings.TrimSpace(memory.Notes))
+	}
+	if len(memory.Facts) > 0 {
+		lines = append(lines, "Saved facts:")
+		for _, fact := range memory.Facts {
+			lines = append(lines, "- "+fact)
+		}
+	}
+	if len(memory.Preferences) > 0 {
+		lines = append(lines, fmt.Sprintf("Preferences: %v", memory.Preferences))
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func (b *Bot) sendMessage(ctx context.Context, chatID, text string) error {
+	_, err := b.sendMessageAndGetID(ctx, chatID, text)
+	return err
+}
+
+func (b *Bot) sendMessageAndGetID(ctx context.Context, chatID, text string) (int64, error) {
+	if b.token == "" || chatID == "" || strings.TrimSpace(text) == "" {
+		return 0, nil
+	}
+
+	form := url.Values{}
+	form.Set("chat_id", chatID)
+	form.Set("text", clampTelegramText(text))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", b.token), strings.NewReader(form.Encode()))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return 0, fmt.Errorf("telegram sendMessage failed: %s", string(body))
+	}
+
+	var parsed telegramAPIResponse
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return 0, err
+	}
+	return parsed.Result.MessageID, nil
+}
+
+func (b *Bot) editMessage(ctx context.Context, chatID string, messageID int64, text string) error {
+	if b.token == "" || chatID == "" || messageID == 0 || strings.TrimSpace(text) == "" {
+		return nil
+	}
+
+	form := url.Values{}
+	form.Set("chat_id", chatID)
+	form.Set("message_id", strconv.FormatInt(messageID, 10))
+	form.Set("text", clampTelegramText(text))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("https://api.telegram.org/bot%s/editMessageText", b.token), strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("telegram editMessageText failed: %s", string(body))
+	}
+	return nil
+}
+
+func preferredChatName(chat telegramChat) string {
+	switch {
+	case strings.TrimSpace(chat.Title) != "":
+		return strings.TrimSpace(chat.Title)
+	case strings.TrimSpace(chat.Username) != "":
+		return strings.TrimSpace(chat.Username)
+	case strings.TrimSpace(chat.FirstName) != "":
+		return strings.TrimSpace(chat.FirstName)
+	default:
+		return ""
+	}
+}
+
+func clampTelegramText(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) <= 3900 {
+		return trimmed
+	}
+	return strings.TrimSpace(trimmed[:3900]) + "\n..."
+}
+
+func isActiveMembership(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "administrator", "member":
+		return true
+	default:
+		return false
+	}
+}
+
+func messageText(message telegramMessage) string {
+	if strings.TrimSpace(message.Text) != "" {
+		return strings.TrimSpace(message.Text)
+	}
+	return strings.TrimSpace(message.Caption)
+}
+
+func extractImageRefs(message telegramMessage) []string {
+	if len(message.Photo) == 0 {
+		return nil
+	}
+	last := message.Photo[len(message.Photo)-1]
+	if strings.TrimSpace(last.FileID) == "" {
+		return nil
+	}
+	return []string{strings.TrimSpace(last.FileID)}
+}
+
+func splitSkillCreatorArgs(text string) (string, string, string, error) {
+	parts := strings.SplitN(strings.TrimSpace(strings.TrimPrefix(text, "/skill_creator")), "|", 3)
+	if len(parts) != 3 {
+		return "", "", "", fmt.Errorf("invalid skill creator args")
+	}
+	name := strings.TrimSpace(parts[0])
+	description := strings.TrimSpace(parts[1])
+	instructions := strings.TrimSpace(parts[2])
+	if name == "" || description == "" || instructions == "" {
+		return "", "", "", fmt.Errorf("invalid skill creator args")
+	}
+	return name, description, instructions, nil
+}
