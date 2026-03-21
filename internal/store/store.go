@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"autocontentuploadai/internal/domain"
@@ -32,10 +33,16 @@ type Store interface {
 	ReleaseRecurringRule(context.Context, string, string, string) error
 	CreateScheduledPost(context.Context, domain.ScheduledPost, []string) (domain.ScheduledPost, []domain.PublishJob, error)
 	ListScheduledPosts(context.Context, string, int) ([]domain.ScheduledPost, error)
+	ListRecentPublishedPosts(context.Context, string, int) ([]domain.ScheduledPost, error)
 	ListPendingJobs(context.Context, string, int) ([]domain.PublishJob, error)
 	UpsertSourceRule(context.Context, domain.SourceRule) (domain.SourceRule, error)
 	ListSourceRules(context.Context, string) ([]domain.SourceRule, error)
 	ListEnabledSourceRulesByChat(context.Context, string, string) ([]domain.SourceRule, error)
+	UpsertFacebookSourceRule(context.Context, domain.FacebookSourceRule) (domain.FacebookSourceRule, error)
+	ListFacebookSourceRules(context.Context, string) ([]domain.FacebookSourceRule, error)
+	AcquireDueFacebookSourceRules(context.Context, time.Time, int, string) ([]domain.FacebookSourceRule, error)
+	AdvanceFacebookSourceRule(context.Context, string, string, time.Time, string, string) error
+	ReleaseFacebookSourceRule(context.Context, string, string, string, time.Time) error
 	CreateSourceEvent(context.Context, domain.SourceEvent) (domain.SourceEvent, bool, error)
 	MarkSourceEventProcessed(context.Context, string, string) error
 	MarkSourceEventFailed(context.Context, string, string) error
@@ -530,6 +537,31 @@ func (s *PostgresStore) ListScheduledPosts(ctx context.Context, workspaceID stri
 	return posts, rows.Err()
 }
 
+func (s *PostgresStore) ListRecentPublishedPosts(ctx context.Context, workspaceID string, limit int) ([]domain.ScheduledPost, error) {
+	query := `
+		SELECT id, workspace_id, source, status, title, body, image_urls, metadata, scheduled_at, created_at, updated_at, canceled_at
+		FROM scheduled_posts
+		WHERE workspace_id = $1 AND status = 'published'
+		ORDER BY updated_at DESC, scheduled_at DESC
+		LIMIT $2`
+
+	rows, err := s.db.QueryContext(ctx, query, workspaceID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var posts []domain.ScheduledPost
+	for rows.Next() {
+		post, err := scanScheduledPost(rows)
+		if err != nil {
+			return nil, err
+		}
+		posts = append(posts, post)
+	}
+	return posts, rows.Err()
+}
+
 func (s *PostgresStore) ListPendingJobs(ctx context.Context, workspaceID string, limit int) ([]domain.PublishJob, error) {
 	query := `
 		SELECT j.id, j.post_id, j.channel_id, j.status, j.attempts, j.next_attempt_at, j.last_error, j.provider_response, j.locked_at, j.lock_token, j.created_at, j.updated_at, j.completed_at
@@ -619,6 +651,170 @@ func (s *PostgresStore) ListEnabledSourceRulesByChat(ctx context.Context, worksp
 		rules = append(rules, rule)
 	}
 	return rules, rows.Err()
+}
+
+func (s *PostgresStore) UpsertFacebookSourceRule(ctx context.Context, rule domain.FacebookSourceRule) (domain.FacebookSourceRule, error) {
+	if rule.ID == "" {
+		rule.ID = uuid.NewString()
+	}
+	if rule.PollIntervalSeconds <= 0 {
+		rule.PollIntervalSeconds = 180
+	}
+	if rule.NextPollAt.IsZero() {
+		rule.NextPollAt = time.Now().UTC()
+	}
+	row := s.db.QueryRowContext(ctx, `
+		INSERT INTO facebook_source_rules (
+			id, workspace_id, source_page_ref, source_page_name, target_channel_id, rewrite_prompt,
+			poll_interval_seconds, enabled, next_poll_at, last_seen_post_id, last_error, lock_token
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, '')
+		ON CONFLICT (workspace_id, source_page_ref, target_channel_id) DO UPDATE
+		SET source_page_name = EXCLUDED.source_page_name,
+		    rewrite_prompt = EXCLUDED.rewrite_prompt,
+		    poll_interval_seconds = EXCLUDED.poll_interval_seconds,
+		    enabled = EXCLUDED.enabled,
+		    updated_at = NOW()
+		RETURNING id, workspace_id, source_page_ref, source_page_name, target_channel_id, rewrite_prompt,
+		          poll_interval_seconds, enabled, next_poll_at, last_seen_post_id, last_error,
+		          locked_at, lock_token, created_at, updated_at
+	`, rule.ID, rule.WorkspaceID, rule.SourcePageRef, rule.SourcePageName, rule.TargetChannelID, rule.RewritePrompt, rule.PollIntervalSeconds, rule.Enabled, rule.NextPollAt, rule.LastSeenPostID, rule.LastError)
+	return scanFacebookSourceRule(row)
+}
+
+func (s *PostgresStore) ListFacebookSourceRules(ctx context.Context, workspaceID string) ([]domain.FacebookSourceRule, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, workspace_id, source_page_ref, source_page_name, target_channel_id, rewrite_prompt,
+		       poll_interval_seconds, enabled, next_poll_at, last_seen_post_id, last_error,
+		       locked_at, lock_token, created_at, updated_at
+		FROM facebook_source_rules
+		WHERE workspace_id = $1
+		ORDER BY created_at DESC
+	`, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var rules []domain.FacebookSourceRule
+	for rows.Next() {
+		rule, err := scanFacebookSourceRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		rules = append(rules, rule)
+	}
+	return rules, rows.Err()
+}
+
+func (s *PostgresStore) AcquireDueFacebookSourceRules(ctx context.Context, now time.Time, batchSize int, lockToken string) ([]domain.FacebookSourceRule, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id
+		FROM facebook_source_rules
+		WHERE enabled = TRUE
+		  AND next_poll_at <= $1
+		  AND (locked_at IS NULL OR locked_at < $2)
+		ORDER BY next_poll_at ASC
+		LIMIT $3
+		FOR UPDATE SKIP LOCKED
+	`, now, now.Add(-5*time.Minute), batchSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE facebook_source_rules
+			SET locked_at = $2, lock_token = $3, updated_at = NOW()
+			WHERE id = $1
+		`, id, now, lockToken); err != nil {
+			return nil, err
+		}
+	}
+
+	bundleRows, err := tx.QueryContext(ctx, `
+		SELECT id, workspace_id, source_page_ref, source_page_name, target_channel_id, rewrite_prompt,
+		       poll_interval_seconds, enabled, next_poll_at, last_seen_post_id, last_error,
+		       locked_at, lock_token, created_at, updated_at
+		FROM facebook_source_rules
+		WHERE lock_token = $1
+		ORDER BY next_poll_at ASC
+	`, lockToken)
+	if err != nil {
+		return nil, err
+	}
+	defer bundleRows.Close()
+
+	var rules []domain.FacebookSourceRule
+	for bundleRows.Next() {
+		rule, err := scanFacebookSourceRule(bundleRows)
+		if err != nil {
+			return nil, err
+		}
+		rules = append(rules, rule)
+	}
+	if err := bundleRows.Err(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return rules, nil
+}
+
+func (s *PostgresStore) AdvanceFacebookSourceRule(ctx context.Context, ruleID, lockToken string, nextPollAt time.Time, lastSeenPostID, lastError string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE facebook_source_rules
+		SET next_poll_at = $3,
+		    last_seen_post_id = COALESCE(NULLIF($4, ''), last_seen_post_id),
+		    last_error = $5,
+		    locked_at = NULL,
+		    lock_token = '',
+		    updated_at = NOW()
+		WHERE id = $1 AND lock_token = $2
+	`, ruleID, lockToken, nextPollAt, strings.TrimSpace(lastSeenPostID), strings.TrimSpace(lastError))
+	return err
+}
+
+func (s *PostgresStore) ReleaseFacebookSourceRule(ctx context.Context, ruleID, lockToken, lastError string, nextPollAt time.Time) error {
+	if nextPollAt.IsZero() {
+		nextPollAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE facebook_source_rules
+		SET next_poll_at = $3,
+		    last_error = $4,
+		    locked_at = NULL,
+		    lock_token = '',
+		    updated_at = NOW()
+		WHERE id = $1 AND lock_token = $2
+	`, ruleID, lockToken, nextPollAt, strings.TrimSpace(lastError))
+	return err
 }
 
 func (s *PostgresStore) CreateSourceEvent(ctx context.Context, event domain.SourceEvent) (domain.SourceEvent, bool, error) {
@@ -1036,6 +1232,28 @@ func scanSourceEvent(scanner interface{ Scan(...any) error }) (domain.SourceEven
 		return domain.SourceEvent{}, err
 	}
 	return item, nil
+}
+
+func scanFacebookSourceRule(scanner interface{ Scan(...any) error }) (domain.FacebookSourceRule, error) {
+	var item domain.FacebookSourceRule
+	err := scanner.Scan(
+		&item.ID,
+		&item.WorkspaceID,
+		&item.SourcePageRef,
+		&item.SourcePageName,
+		&item.TargetChannelID,
+		&item.RewritePrompt,
+		&item.PollIntervalSeconds,
+		&item.Enabled,
+		&item.NextPollAt,
+		&item.LastSeenPostID,
+		&item.LastError,
+		&item.LockedAt,
+		&item.LockToken,
+		&item.CreatedAt,
+		&item.UpdatedAt,
+	)
+	return item, err
 }
 
 func scanChatMemory(scanner interface{ Scan(...any) error }) (domain.ChatMemory, error) {

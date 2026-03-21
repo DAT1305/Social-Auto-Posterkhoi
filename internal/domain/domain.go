@@ -120,6 +120,24 @@ type SourceEvent struct {
 	UpdatedAt       time.Time
 }
 
+type FacebookSourceRule struct {
+	ID                  string
+	WorkspaceID         string
+	SourcePageRef       string
+	SourcePageName      string
+	TargetChannelID     string
+	RewritePrompt       string
+	PollIntervalSeconds int
+	Enabled             bool
+	NextPollAt          time.Time
+	LastSeenPostID      string
+	LastError           string
+	LockedAt            *time.Time
+	LockToken           string
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
 type ChatMemory struct {
 	ID              string
 	WorkspaceID     string

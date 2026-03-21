@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"autocontentuploadai/internal/agent"
 	"autocontentuploadai/internal/domain"
 	"autocontentuploadai/internal/notebooklmops"
 	"autocontentuploadai/internal/service"
@@ -74,6 +75,11 @@ type telegramAPIResponse struct {
 	} `json:"result"`
 }
 
+type telegramBotCommand struct {
+	Command     string `json:"command"`
+	Description string `json:"description"`
+}
+
 func New(token string, admin *service.AdminService, pollInterval time.Duration) *Bot {
 	return &Bot{
 		token:        token,
@@ -90,6 +96,7 @@ func (b *Bot) Run(ctx context.Context) error {
 	if b.token == "" {
 		return nil
 	}
+	_ = b.syncCommands(ctx)
 
 	ticker := time.NewTicker(b.pollInterval)
 	defer ticker.Stop()
@@ -157,6 +164,57 @@ func (b *Bot) pollOnce(ctx context.Context) error {
 				continue
 			}
 		}
+	}
+	return nil
+}
+
+func (b *Bot) syncCommands(ctx context.Context) error {
+	commands := []telegramBotCommand{
+		{Command: "start", Description: "Show help and main commands"},
+		{Command: "help", Description: "Show help and main commands"},
+		{Command: "health", Description: "Check bot and backend health"},
+		{Command: "workspace", Description: "Show workspace status"},
+		{Command: "channels", Description: "List configured destinations"},
+		{Command: "queue", Description: "Show scheduled posts"},
+		{Command: "schedule", Description: "Create a scheduled post from a brief"},
+		{Command: "cron_to", Description: "Create a recurring cron post rule"},
+		{Command: "cron_rules", Description: "List recurring cron rules"},
+		{Command: "source_to", Description: "Track Telegram source to one destination"},
+		{Command: "facebook_source_to", Description: "Track a public Facebook page to one destination"},
+		{Command: "facebook_sources", Description: "List Facebook source tracking rules"},
+		{Command: "facebook_posts", Description: "List recent posts from a configured page"},
+		{Command: "facebook_comment_latest", Description: "Comment on the latest page post"},
+		{Command: "brand_profile", Description: "Show destination brand memory"},
+		{Command: "set_brand_profile", Description: "Set tone, style, CTA, banned words, auto comment"},
+		{Command: "ab_post", Description: "Generate A/B variants and pick a winner"},
+		{Command: "ab_publish", Description: "Publish the winning A/B variant now"},
+		{Command: "topic_hunt", Description: "Find hot topics and post ideas from the web"},
+		{Command: "memory", Description: "Show long-term chat memory"},
+		{Command: "forget_memory", Description: "Clear long-term chat memory"},
+		{Command: "skills", Description: "List loaded agent skills"},
+		{Command: "notebooklm_health", Description: "Check NotebookLM status"},
+		{Command: "notebooklm_notebooks", Description: "List NotebookLM notebooks"},
+		{Command: "notebooklm_auth", Description: "Open NotebookLM login flow"},
+	}
+	payload, err := json.Marshal(map[string]any{
+		"commands": commands,
+	})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("https://api.telegram.org/bot%s/setMyCommands", b.token), strings.NewReader(url.Values{"commands": {string(payload)}}.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("telegram setMyCommands failed: %s", string(body))
 	}
 	return nil
 }
@@ -241,7 +299,14 @@ func (b *Bot) handleMessage(ctx context.Context, chat telegramChat, message tele
 			"/connect_facebook_page <name> <target_id> <token_env_key>",
 			"/connect_facebook_group <name> <target_id> <token_env_key>",
 			"/connect_facebook_personal <name> <profile_id>",
+			"/facebook_source_to <source_page_ref> <target_channel_id> [rewrite_prompt]",
+			"/facebook_sources",
 			"/source_to <source_ref> <target_channel_id> [rewrite_prompt]",
+			"/brand_profile <channel_id>",
+			"/set_brand_profile <channel_id> | tone=... | style=... | cta=... | banned=a,b | comment=...",
+			"/ab_post <target_channel_id> | <brief>",
+			"/ab_publish <target_channel_id> | <brief>",
+			"/topic_hunt <query>",
 			"/cron_to <target_channel_id> | <cron_expr> | <message>",
 			"/cron_rules",
 			"/facebook_posts <channel_id> [limit]",
@@ -524,6 +589,94 @@ func (b *Bot) handleMessage(ctx context.Context, chat telegramChat, message tele
 			return err
 		}
 		return b.sendMessage(ctx, chatID, fmt.Sprintf("connected facebook personal %s (%s)", channel.Name, channel.ID))
+	case "/facebook_source_to":
+		if len(fields) < 3 {
+			return b.sendMessage(ctx, chatID, "usage: /facebook_source_to <source_page_ref> <target_channel_id> [rewrite_prompt]")
+		}
+		rewritePrompt := strings.TrimSpace(strings.TrimPrefix(text, fields[0]+" "+fields[1]+" "+fields[2]))
+		rule, err := b.admin.CreateFacebookSourceRuleToChannel(ctx, fields[1], fields[2], rewritePrompt, 180)
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("facebook source rule active: source=%s -> target=%s", rule.SourcePageRef, rule.TargetChannelID))
+	case "/facebook_sources":
+		rules, err := b.admin.ListFacebookSourceRules(ctx)
+		if err != nil {
+			return err
+		}
+		if len(rules) == 0 {
+			return b.sendMessage(ctx, chatID, "no facebook source rules")
+		}
+		lines := []string{"facebook source rules:"}
+		for _, rule := range rules {
+			lines = append(lines, fmt.Sprintf("- %s -> %s | next=%s", rule.SourcePageRef, rule.TargetChannelID, rule.NextPollAt.Format(time.RFC3339)))
+		}
+		return b.sendMessage(ctx, chatID, strings.Join(lines, "\n"))
+	case "/brand_profile":
+		if len(fields) != 2 {
+			return b.sendMessage(ctx, chatID, "usage: /brand_profile <channel_id>")
+		}
+		channel, profile, err := b.admin.GetChannelBrandProfile(ctx, fields[1])
+		if err != nil {
+			return err
+		}
+		summary := renderBrandProfileText(profile)
+		if summary == "" {
+			summary = "(empty)"
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("brand profile for %s:\n%s", channel.Name, summary))
+	case "/set_brand_profile":
+		channelID, profile, err := splitBrandProfileArgs(text)
+		if err != nil {
+			return b.sendMessage(ctx, chatID, "usage: /set_brand_profile <channel_id> | tone=... | style=... | cta=... | banned=a,b | comment=...")
+		}
+		channel, updated, err := b.admin.SetChannelBrandProfile(ctx, channelID, profile)
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("updated brand profile for %s:\n%s", channel.Name, renderBrandProfileText(updated)))
+	case "/ab_post":
+		targetChannelID, brief, err := splitABArgs(text, "/ab_post")
+		if err != nil {
+			return b.sendMessage(ctx, chatID, "usage: /ab_post <target_channel_id> | <brief>")
+		}
+		result, _, err := b.admin.GenerateABPostOptions(ctx, brief, []string{targetChannelID})
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, clampTelegramText(renderABResult(result)))
+	case "/ab_publish":
+		targetChannelID, brief, err := splitABArgs(text, "/ab_publish")
+		if err != nil {
+			return b.sendMessage(ctx, chatID, "usage: /ab_publish <target_channel_id> | <brief>")
+		}
+		result, _, err := b.admin.GenerateABPostOptions(ctx, brief, []string{targetChannelID})
+		if err != nil {
+			return err
+		}
+		winner := chooseABWinner(result)
+		post, jobs, err := b.admin.CreatePostFromContent(ctx, winner.Title, winner.Body, winner.ImageURLs, []string{targetChannelID}, true, winner.Metadata)
+		if err != nil {
+			return err
+		}
+		return b.sendMessage(ctx, chatID, fmt.Sprintf("published A/B winner %s as post %s for %d target(s)", result.Winner, post.ID, len(jobs)))
+	case "/topic_hunt":
+		if len(fields) < 2 {
+			return b.sendMessage(ctx, chatID, "usage: /topic_hunt <query>")
+		}
+		query := strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
+		ideas, _, _, err := b.admin.HuntHotTopics(ctx, query, 3)
+		if err != nil {
+			return err
+		}
+		if len(ideas) == 0 {
+			return b.sendMessage(ctx, chatID, "no topic ideas found")
+		}
+		lines := []string{"topic ideas:"}
+		for i, idea := range ideas {
+			lines = append(lines, fmt.Sprintf("%d. %s\n- angle: %s\n- brief: %s", i+1, idea.Title, idea.Angle, idea.Brief))
+		}
+		return b.sendMessage(ctx, chatID, clampTelegramText(strings.Join(lines, "\n")))
 	case "/source_to":
 		if len(fields) < 3 {
 			return b.sendMessage(ctx, chatID, "usage: /source_to <source_ref> <target_channel_id> [rewrite_prompt]")
@@ -869,6 +1022,102 @@ func splitCronRuleArgs(text string) (string, string, string, error) {
 		return "", "", "", fmt.Errorf("invalid cron args")
 	}
 	return targetChannelID, cronExpr, body, nil
+}
+
+func splitBrandProfileArgs(text string) (string, service.BrandProfile, error) {
+	payload := strings.TrimSpace(strings.TrimPrefix(text, "/set_brand_profile"))
+	parts := strings.Split(payload, "|")
+	if len(parts) < 2 {
+		return "", service.BrandProfile{}, fmt.Errorf("invalid brand profile args")
+	}
+	channelID := strings.TrimSpace(parts[0])
+	if channelID == "" {
+		return "", service.BrandProfile{}, fmt.Errorf("invalid brand profile args")
+	}
+	profile := service.BrandProfile{}
+	for _, part := range parts[1:] {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		kv := strings.SplitN(part, "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(kv[0]))
+		value := strings.TrimSpace(kv[1])
+		switch key {
+		case "tone":
+			profile.Tone = value
+		case "style":
+			profile.Style = value
+		case "cta":
+			profile.CTA = value
+		case "banned":
+			for _, item := range strings.Split(value, ",") {
+				if item = strings.TrimSpace(item); item != "" {
+					profile.BannedWords = append(profile.BannedWords, item)
+				}
+			}
+		case "comment":
+			profile.CommentAutoReply = value
+		}
+	}
+	return channelID, profile, nil
+}
+
+func splitABArgs(text, command string) (string, string, error) {
+	payload := strings.TrimSpace(strings.TrimPrefix(text, command))
+	parts := strings.SplitN(payload, "|", 2)
+	if len(parts) != 2 {
+		return "", "", fmt.Errorf("invalid ab args")
+	}
+	channelID := strings.TrimSpace(parts[0])
+	brief := strings.TrimSpace(parts[1])
+	if channelID == "" || brief == "" {
+		return "", "", fmt.Errorf("invalid ab args")
+	}
+	return channelID, brief, nil
+}
+
+func renderABResult(result agent.ABResult) string {
+	return strings.TrimSpace(fmt.Sprintf(
+		"A/B result for %s\n\nA. %s\n%s\n\nB. %s\n%s\n\nWinner: %s\nWhy: %s",
+		strings.TrimSpace(result.TargetLabel),
+		strings.TrimSpace(result.VariantA.Title),
+		strings.TrimSpace(result.VariantA.Body),
+		strings.TrimSpace(result.VariantB.Title),
+		strings.TrimSpace(result.VariantB.Body),
+		strings.TrimSpace(result.Winner),
+		strings.TrimSpace(result.WinnerWhy),
+	))
+}
+
+func chooseABWinner(result agent.ABResult) agent.ABOption {
+	if strings.EqualFold(strings.TrimSpace(result.Winner), "B") {
+		return result.VariantB
+	}
+	return result.VariantA
+}
+
+func renderBrandProfileText(profile service.BrandProfile) string {
+	lines := make([]string, 0, 5)
+	if strings.TrimSpace(profile.Tone) != "" {
+		lines = append(lines, "tone="+strings.TrimSpace(profile.Tone))
+	}
+	if strings.TrimSpace(profile.Style) != "" {
+		lines = append(lines, "style="+strings.TrimSpace(profile.Style))
+	}
+	if strings.TrimSpace(profile.CTA) != "" {
+		lines = append(lines, "cta="+strings.TrimSpace(profile.CTA))
+	}
+	if len(profile.BannedWords) > 0 {
+		lines = append(lines, "banned="+strings.Join(profile.BannedWords, ", "))
+	}
+	if strings.TrimSpace(profile.CommentAutoReply) != "" {
+		lines = append(lines, "comment="+strings.TrimSpace(profile.CommentAutoReply))
+	}
+	return strings.Join(lines, "\n")
 }
 
 func wantsNotebookLMAuth(text string) bool {

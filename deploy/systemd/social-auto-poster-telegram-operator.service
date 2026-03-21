@@ -1,0 +1,15 @@
+[Unit]
+Description=Social Auto Poster Telegram Operator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__INSTALL_DIR__/current
+EnvironmentFile=__INSTALL_DIR__/app.env
+ExecStart=__INSTALL_DIR__/venv/bin/python __INSTALL_DIR__/current/workers/telegram_operator/main.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

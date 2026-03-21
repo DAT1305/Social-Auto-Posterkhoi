@@ -109,6 +109,30 @@ CREATE TABLE IF NOT EXISTS telegram_source_events (
 CREATE UNIQUE INDEX IF NOT EXISTS telegram_source_events_rule_message_idx
     ON telegram_source_events (rule_id, source_message_id);
 
+CREATE TABLE IF NOT EXISTS facebook_source_rules (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    source_page_ref TEXT NOT NULL,
+    source_page_name TEXT NOT NULL DEFAULT '',
+    target_channel_id UUID NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    rewrite_prompt TEXT NOT NULL DEFAULT '',
+    poll_interval_seconds INTEGER NOT NULL DEFAULT 180,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    next_poll_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen_post_id TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    locked_at TIMESTAMPTZ,
+    lock_token TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS facebook_source_rules_unique_idx
+    ON facebook_source_rules (workspace_id, source_page_ref, target_channel_id);
+
+CREATE INDEX IF NOT EXISTS facebook_source_rules_next_poll_idx
+    ON facebook_source_rules (workspace_id, next_poll_at);
+
 CREATE TABLE IF NOT EXISTS chat_memories (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,

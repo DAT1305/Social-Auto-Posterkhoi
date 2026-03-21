@@ -283,11 +283,20 @@ func (s *AdminService) scheduleBrief(ctx context.Context, brief string, forcedTa
 	if len(channels) == 0 {
 		return domain.ScheduledPost{}, nil, fmt.Errorf("no active channels configured")
 	}
+	recentPublished, _ := s.store.ListRecentPublishedPosts(ctx, workspace.ID, 5)
+	forcedTargets := filterChannelsByID(channels, forcedTargetChannelIDs)
+	agentBrief := brief
+	if len(forcedTargets) > 0 {
+		agentBrief = s.brandAwareBrief(brief, forcedTargets)
+	}
+	if recentSummary := renderRecentPublishedSummary(recentPublished); recentSummary != "" {
+		agentBrief = strings.TrimSpace(agentBrief + "\n\nAvoid duplicating these recently published posts:\n" + recentSummary)
+	}
 
 	run, err := s.store.CreateAgentRun(ctx, domain.AgentRun{
 		ID:          uuid.NewString(),
 		WorkspaceID: workspace.ID,
-		Brief:       brief,
+		Brief:       agentBrief,
 		Model:       "default",
 		Status:      domain.AgentRunStatusRunning,
 	})
@@ -295,7 +304,7 @@ func (s *AdminService) scheduleBrief(ctx context.Context, brief string, forcedTa
 		return domain.ScheduledPost{}, nil, err
 	}
 
-	plan, metadata, err := s.agent.GeneratePlan(ctx, workspace, channels, brief)
+	plan, metadata, err := s.agent.GeneratePlan(ctx, workspace, channels, agentBrief)
 	if err != nil {
 		_ = s.store.CompleteAgentRun(ctx, run.ID, domain.AgentRunStatusFailed, err.Error(), map[string]any{"error": err.Error()}, time.Now())
 		return domain.ScheduledPost{}, nil, err
@@ -325,6 +334,7 @@ func (s *AdminService) scheduleBrief(ctx context.Context, brief string, forcedTa
 			targetIDs = append(targetIDs, channel.ID)
 		}
 	}
+	targetChannels := filterChannelsByID(channels, targetIDs)
 
 	scheduledAt, err := timing.NormalizeScheduledAt(plan.ScheduledAt, workspace.Timezone, s.defaultScheduleNow())
 	if err != nil {
@@ -337,7 +347,7 @@ func (s *AdminService) scheduleBrief(ctx context.Context, brief string, forcedTa
 		}
 	}
 
-	post, jobs, err := s.store.CreateScheduledPost(ctx, domain.ScheduledPost{
+	postDraft := domain.ScheduledPost{
 		WorkspaceID: workspace.ID,
 		Source:      domain.PostSourceAgent,
 		Status:      domain.PostStatusScheduled,
@@ -346,7 +356,9 @@ func (s *AdminService) scheduleBrief(ctx context.Context, brief string, forcedTa
 		ImageURLs:   plan.ImageURLs,
 		Metadata:    plan.Metadata,
 		ScheduledAt: scheduledAt,
-	}, targetIDs)
+	}
+	applyBrandProfileToPost(&postDraft, targetChannels)
+	post, jobs, err := s.store.CreateScheduledPost(ctx, postDraft, targetIDs)
 	if err != nil {
 		return domain.ScheduledPost{}, nil, err
 	}
@@ -599,6 +611,7 @@ func (s *AdminService) chat(ctx context.Context, chatID, userText, lastTelegramR
 	if err != nil {
 		return ChatResult{}, err
 	}
+	recentPublished, _ := s.store.ListRecentPublishedPosts(ctx, workspace.ID, 6)
 
 	memory, err := s.getOrCreateChatMemory(ctx, chatID)
 	if err != nil {
@@ -632,6 +645,11 @@ func (s *AdminService) chat(ctx context.Context, chatID, userText, lastTelegramR
 		"If the user asks to post to Facebook without naming a Page, inspect configured channels first and choose only one clearly suitable Facebook destination instead of all channels.",
 		"If the user asks about recent posts on a configured Facebook Page, call list_facebook_page_posts for that page.",
 		"If the user asks to comment on a configured Facebook Page post, inspect channels first, list recent posts if needed, then call comment_facebook_post with the chosen page and comment text.",
+		"If the user asks to track a public Facebook Page and repost new posts into a configured destination, inspect channels first and call create_facebook_source_rule.",
+		"If the user asks about destination tone, brand voice, CTA, banned words, or auto comment rules, use brand profile tools instead of guessing.",
+		"If the user asks for A/B copy or wants two versions with a best choice, call generate_ab_post_options.",
+		"If the user asks to publish the chosen A/B winner, call create_post_from_content with the selected variant and exact destination ids.",
+		"If the user asks to hunt hot topics, find trending content ideas, or propose daily topics, call hunt_hot_topics before writing.",
 		"If a configured destination title matches a Facebook Page name, treat it as a Facebook target and do not send that title into Telegram resolve, join, latest, or search tools.",
 		"Use skill management tools when the user wants to list installable system skills, install a skill into the project, or create a new project skill.",
 		"If native tool calls are unavailable, request exactly one tool by returning JSON: {\"tool_name\":\"...\",\"arguments\":{...}}.",
@@ -674,6 +692,9 @@ func (s *AdminService) chat(ctx context.Context, chatID, userText, lastTelegramR
 		if configuredSummary := renderConfiguredChannelSummary(channels); configuredSummary != "" {
 			sections = append(sections, "Configured destinations:\n"+configuredSummary)
 		}
+		if recentSummary := renderRecentPublishedSummary(recentPublished); recentSummary != "" {
+			sections = append(sections, "Recent published posts:\n"+recentSummary)
+		}
 		if memorySummary != "" {
 			sections = append(sections, "Long-term memory:\n"+memorySummary)
 		}
@@ -683,7 +704,11 @@ func (s *AdminService) chat(ctx context.Context, chatID, userText, lastTelegramR
 		sections = append(sections, "User request: "+userText)
 		userPrompt = strings.Join(sections, "\n\n")
 	} else if configuredSummary := renderConfiguredChannelSummary(channels); configuredSummary != "" {
-		userPrompt = "Configured destinations:\n" + configuredSummary + "\n\nUser request: " + userText
+		userPrompt = "Configured destinations:\n" + configuredSummary
+		if recentSummary := renderRecentPublishedSummary(recentPublished); recentSummary != "" {
+			userPrompt += "\n\nRecent published posts:\n" + recentSummary
+		}
+		userPrompt += "\n\nUser request: " + userText
 	}
 
 	toolSpecs := []agent.ToolSpec{
@@ -778,6 +803,38 @@ func (s *AdminService) chat(ctx context.Context, chatID, userText, lastTelegramR
 			},
 		},
 		{
+			Name:        "create_facebook_source_rule",
+			Description: "Create or update a public Facebook Page source tracking rule that rewrites new posts into one configured destination.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"source_page_ref": map[string]any{
+						"type":        "string",
+						"description": "Public Facebook Page id, username, or graph ref.",
+					},
+					"target_channel_id": map[string]any{
+						"type":        "string",
+						"description": "Exact configured destination channel id.",
+					},
+					"rewrite_prompt": map[string]any{
+						"type": "string",
+					},
+					"poll_interval_seconds": map[string]any{
+						"type": "integer",
+					},
+				},
+				"required": []string{"source_page_ref", "target_channel_id"},
+			},
+		},
+		{
+			Name:        "list_facebook_source_rules",
+			Description: "List configured Facebook source tracking rules.",
+			Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+		{
 			Name:        "list_facebook_page_posts",
 			Description: "List recent posts for one configured Facebook Page destination.",
 			Parameters: map[string]any{
@@ -815,6 +872,88 @@ func (s *AdminService) chat(ctx context.Context, chatID, userText, lastTelegramR
 					},
 				},
 				"required": []string{"channel_id", "message"},
+			},
+		},
+		{
+			Name:        "get_brand_profile",
+			Description: "Get the brand profile for one configured destination channel.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"channel_id": map[string]any{
+						"type": "string",
+					},
+				},
+				"required": []string{"channel_id"},
+			},
+		},
+		{
+			Name:        "set_brand_profile",
+			Description: "Set tone, style, CTA, banned words, and auto comment for one configured destination channel.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"channel_id": map[string]any{"type": "string"},
+					"tone":       map[string]any{"type": "string"},
+					"style":      map[string]any{"type": "string"},
+					"cta":        map[string]any{"type": "string"},
+					"banned_words": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "string",
+						},
+					},
+					"comment_auto_reply": map[string]any{"type": "string"},
+				},
+				"required": []string{"channel_id"},
+			},
+		},
+		{
+			Name:        "generate_ab_post_options",
+			Description: "Generate variant A and B for a brief, choose the best one, and return the winner.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"brief": map[string]any{"type": "string"},
+					"target_channel_ids": map[string]any{
+						"type":  "array",
+						"items": map[string]any{"type": "string"},
+					},
+				},
+				"required": []string{"brief", "target_channel_ids"},
+			},
+		},
+		{
+			Name:        "create_post_from_content",
+			Description: "Create a scheduled post directly from already-written content for exact destinations.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"title": map[string]any{"type": "string"},
+					"body":  map[string]any{"type": "string"},
+					"image_urls": map[string]any{
+						"type":  "array",
+						"items": map[string]any{"type": "string"},
+					},
+					"target_channel_ids": map[string]any{
+						"type":  "array",
+						"items": map[string]any{"type": "string"},
+					},
+					"publish_now": map[string]any{"type": "boolean"},
+				},
+				"required": []string{"body", "target_channel_ids"},
+			},
+		},
+		{
+			Name:        "hunt_hot_topics",
+			Description: "Search the web for hot topics and return post idea candidates.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string"},
+					"count": map[string]any{"type": "integer"},
+				},
+				"required": []string{"query"},
 			},
 		},
 		{
@@ -1182,6 +1321,29 @@ func (s *AdminService) chat(ctx context.Context, chatID, userText, lastTelegramR
 			}
 			payload, err := json.Marshal(rule)
 			return string(payload), err
+		case "create_facebook_source_rule":
+			var args struct {
+				SourcePageRef       string `json:"source_page_ref"`
+				TargetChannelID     string `json:"target_channel_id"`
+				RewritePrompt       string `json:"rewrite_prompt"`
+				PollIntervalSeconds int    `json:"poll_interval_seconds"`
+			}
+			if err := decodeToolArgs(invocation.Arguments, &args); err != nil {
+				return "", err
+			}
+			rule, err := s.CreateFacebookSourceRuleToChannel(ctx, strings.TrimSpace(args.SourcePageRef), strings.TrimSpace(args.TargetChannelID), strings.TrimSpace(args.RewritePrompt), args.PollIntervalSeconds)
+			if err != nil {
+				return "", err
+			}
+			payload, err := json.Marshal(rule)
+			return string(payload), err
+		case "list_facebook_source_rules":
+			rules, err := s.ListFacebookSourceRules(ctx)
+			if err != nil {
+				return "", err
+			}
+			payload, err := json.Marshal(rules)
+			return string(payload), err
 		case "list_facebook_page_posts":
 			var args struct {
 				ChannelID string `json:"channel_id"`
@@ -1212,6 +1374,105 @@ func (s *AdminService) chat(ctx context.Context, chatID, userText, lastTelegramR
 			payload, err := json.Marshal(map[string]any{
 				"post":    post,
 				"comment": comment,
+			})
+			return string(payload), err
+		case "get_brand_profile":
+			var args struct {
+				ChannelID string `json:"channel_id"`
+			}
+			if err := decodeToolArgs(invocation.Arguments, &args); err != nil {
+				return "", err
+			}
+			channel, profile, err := s.GetChannelBrandProfile(ctx, strings.TrimSpace(args.ChannelID))
+			if err != nil {
+				return "", err
+			}
+			payload, err := json.Marshal(map[string]any{
+				"channel": channel,
+				"profile": profile,
+			})
+			return string(payload), err
+		case "set_brand_profile":
+			var args struct {
+				ChannelID        string   `json:"channel_id"`
+				Tone             string   `json:"tone"`
+				Style            string   `json:"style"`
+				CTA              string   `json:"cta"`
+				BannedWords      []string `json:"banned_words"`
+				CommentAutoReply string   `json:"comment_auto_reply"`
+			}
+			if err := decodeToolArgs(invocation.Arguments, &args); err != nil {
+				return "", err
+			}
+			channel, profile, err := s.SetChannelBrandProfile(ctx, strings.TrimSpace(args.ChannelID), BrandProfile{
+				Tone:             strings.TrimSpace(args.Tone),
+				Style:            strings.TrimSpace(args.Style),
+				CTA:              strings.TrimSpace(args.CTA),
+				BannedWords:      args.BannedWords,
+				CommentAutoReply: strings.TrimSpace(args.CommentAutoReply),
+			})
+			if err != nil {
+				return "", err
+			}
+			payload, err := json.Marshal(map[string]any{
+				"channel": channel,
+				"profile": profile,
+			})
+			return string(payload), err
+		case "generate_ab_post_options":
+			var args struct {
+				Brief            string   `json:"brief"`
+				TargetChannelIDs []string `json:"target_channel_ids"`
+			}
+			if err := decodeToolArgs(invocation.Arguments, &args); err != nil {
+				return "", err
+			}
+			result, targets, err := s.GenerateABPostOptions(ctx, strings.TrimSpace(args.Brief), args.TargetChannelIDs)
+			if err != nil {
+				return "", err
+			}
+			payload, err := json.Marshal(map[string]any{
+				"targets": targets,
+				"result":  result,
+			})
+			return string(payload), err
+		case "create_post_from_content":
+			var args struct {
+				Title            string         `json:"title"`
+				Body             string         `json:"body"`
+				ImageURLs        []string       `json:"image_urls"`
+				TargetChannelIDs []string       `json:"target_channel_ids"`
+				PublishNow       bool           `json:"publish_now"`
+				Metadata         map[string]any `json:"metadata"`
+			}
+			if err := decodeToolArgs(invocation.Arguments, &args); err != nil {
+				return "", err
+			}
+			post, jobs, err := s.CreatePostFromContent(ctx, strings.TrimSpace(args.Title), strings.TrimSpace(args.Body), args.ImageURLs, args.TargetChannelIDs, args.PublishNow, args.Metadata)
+			if err != nil {
+				return "", err
+			}
+			payload, err := json.Marshal(map[string]any{
+				"post": post,
+				"jobs": jobs,
+			})
+			return string(payload), err
+		case "hunt_hot_topics":
+			var args struct {
+				Query string `json:"query"`
+				Count int    `json:"count"`
+			}
+			if err := decodeToolArgs(invocation.Arguments, &args); err != nil {
+				return "", err
+			}
+			ideas, results, articles, err := s.HuntHotTopics(ctx, strings.TrimSpace(args.Query), args.Count)
+			if err != nil {
+				return "", err
+			}
+			payload, err := json.Marshal(map[string]any{
+				"ideas":    ideas,
+				"results":  results,
+				"articles": articles,
 			})
 			return string(payload), err
 		case "create_mirror_rule":
@@ -2234,7 +2495,7 @@ func (s *AdminService) tryHandleDirectFacebookIntent(ctx context.Context, channe
 		for _, personal := range personals {
 			lines = append(lines, fmt.Sprintf("- Personal: %s (%s)", personal.Name, personal.ExternalID))
 		}
-		lines = append(lines, "Minh dang duoc phep dang bai vao cac dich da ket noi, nhung chua co Facebook source reader de doc page/group rieng tuong tu Telegram.")
+		lines = append(lines, "Minh dang duoc phep dang bai vao cac dich da ket noi, va da co the tao rule theo doi public Facebook Page de rewrite/repost vao dich nay.")
 		return ChatResult{Reply: strings.Join(lines, "\n")}, true, nil
 	}
 
@@ -2249,7 +2510,7 @@ func (s *AdminService) tryHandleDirectFacebookIntent(ctx context.Context, channe
 		for _, personal := range personals {
 			lines = append(lines, fmt.Sprintf("- Personal bridge: %s", personal.Name))
 		}
-		lines = append(lines, "Minh chua co quyen tu dong doc noi dung Facebook rieng tu hay page private, va chua co worker theo doi source Facebook nhu Telegram.")
+		lines = append(lines, "Minh co the dang bai, comment vao page da ket noi, va theo doi public Facebook Page theo rule. Minh khong tu doc duoc Facebook private/profile/group bi han che quyen.")
 		return ChatResult{Reply: strings.Join(lines, "\n")}, true, nil
 	}
 
@@ -2930,7 +3191,33 @@ func renderConfiguredChannelSummary(channels []domain.Channel) string {
 		if strings.TrimSpace(channel.Name) == "" {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("- [%s] %s", channel.Kind, channel.Name))
+		line := fmt.Sprintf("- [%s] %s", channel.Kind, channel.Name)
+		if brandSummary := renderBrandProfile(brandProfileFromChannel(channel)); brandSummary != "" {
+			line += " {" + brandSummary + "}"
+		}
+		lines = append(lines, line)
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func renderRecentPublishedSummary(posts []domain.ScheduledPost) string {
+	if len(posts) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, len(posts))
+	for _, post := range posts {
+		title := strings.TrimSpace(post.Title)
+		if title == "" {
+			title = strings.TrimSpace(post.Body)
+		}
+		if title == "" {
+			continue
+		}
+		runes := []rune(title)
+		if len(runes) > 100 {
+			title = string(runes[:100]) + "..."
+		}
+		lines = append(lines, fmt.Sprintf("- %s | %s", post.UpdatedAt.Format("2006-01-02 15:04"), title))
 	}
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }

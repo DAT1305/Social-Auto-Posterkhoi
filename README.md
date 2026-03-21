@@ -13,6 +13,7 @@
   <p>
     <a href="#features">Features</a> |
     <a href="#quick-start">Quick Start</a> |
+    <a href="#release-install">Release Install</a> |
     <a href="#project-structure">Project Structure</a> |
     <a href="#roadmap">Roadmap</a> |
     <a href="#license">License</a>
@@ -204,6 +205,49 @@ Main config groups:
 - `FACEBOOK_GRAPH_BASE_URL`, `FACEBOOK_PAGE_TOKEN_*`
 - `FACEBOOK_AUTOMATION_*`
 - scheduler and publisher tuning values
+
+## Release Install
+
+If you want a prebuilt Ubuntu-friendly bundle instead of running Go directly:
+
+### Build the release bundle
+
+On the maintainer machine:
+
+```powershell
+pwsh ./scripts/release/build-release.ps1
+```
+
+This creates:
+
+- `.dist/social-auto-poster-ubuntu-amd64-<version>/social-auto-poster`
+- `.dist/social-auto-poster-ubuntu-amd64-<version>/social-auto-poster-ubuntu-amd64-<version>.tar.gz`
+
+### Install on Ubuntu VPS
+
+1. Upload and extract the release bundle
+2. Run:
+
+```bash
+cd social-auto-poster
+sudo bash ./scripts/release/install-ubuntu.sh
+```
+
+The installer will:
+
+- place the app under `/opt/social-auto-poster`
+- create Python venvs and install Telegram worker dependencies
+- install NotebookLM operator dependencies with `npm`
+- install `systemd` unit files
+- create `/opt/social-auto-poster/app.env` from `.env.example` if it does not exist
+
+Then:
+
+```bash
+sudo nano /opt/social-auto-poster/app.env
+psql "$DATABASE_URL" -f /opt/social-auto-poster/current/db/schema.sql
+sudo systemctl enable --now social-auto-poster.service
+```
 
 ## Telegram Commands
 

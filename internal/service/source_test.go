@@ -157,14 +157,23 @@ func (s *sourceTestStore) CreateScheduledPost(_ context.Context, post domain.Sch
 func (s *sourceTestStore) ListScheduledPosts(context.Context, string, int) ([]domain.ScheduledPost, error) {
 	return nil, nil
 }
+func (s *sourceTestStore) ListRecentPublishedPosts(context.Context, string, int) ([]domain.ScheduledPost, error) {
+	return nil, nil
+}
 func (s *sourceTestStore) ListPendingJobs(context.Context, string, int) ([]domain.PublishJob, error) {
 	return nil, nil
 }
 func (s *sourceTestStore) UpsertSourceRule(context.Context, domain.SourceRule) (domain.SourceRule, error) {
 	return domain.SourceRule{}, nil
 }
+func (s *sourceTestStore) UpsertFacebookSourceRule(context.Context, domain.FacebookSourceRule) (domain.FacebookSourceRule, error) {
+	return domain.FacebookSourceRule{}, nil
+}
 func (s *sourceTestStore) ListSourceRules(context.Context, string) ([]domain.SourceRule, error) {
 	return s.rules, nil
+}
+func (s *sourceTestStore) ListFacebookSourceRules(context.Context, string) ([]domain.FacebookSourceRule, error) {
+	return nil, nil
 }
 func (s *sourceTestStore) ListEnabledSourceRulesByChat(_ context.Context, _ string, sourceChatID string) ([]domain.SourceRule, error) {
 	var out []domain.SourceRule
@@ -174,6 +183,15 @@ func (s *sourceTestStore) ListEnabledSourceRulesByChat(_ context.Context, _ stri
 		}
 	}
 	return out, nil
+}
+func (s *sourceTestStore) AcquireDueFacebookSourceRules(context.Context, time.Time, int, string) ([]domain.FacebookSourceRule, error) {
+	return nil, nil
+}
+func (s *sourceTestStore) AdvanceFacebookSourceRule(context.Context, string, string, time.Time, string, string) error {
+	return nil
+}
+func (s *sourceTestStore) ReleaseFacebookSourceRule(context.Context, string, string, string, time.Time) error {
+	return nil
 }
 func (s *sourceTestStore) CreateSourceEvent(_ context.Context, event domain.SourceEvent) (domain.SourceEvent, bool, error) {
 	if s.seenEvents == nil {

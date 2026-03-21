@@ -554,10 +554,12 @@ Rules:
 Workspace timezone: %s
 Source chat: %s (%s)
 Target channel: %s (%s)
+Target brand memory:
+%s
 Custom rewrite instruction: %s
 Source text:
 %s
-`, targetPromptName, strings.Join(formatRules, "\n"), workspace.Timezone, sourceRule.SourceChatName, sourceRule.SourceChatID, targetChannel.Name, targetChannel.ID, sourceRule.RewritePrompt, sourceText))
+`, targetPromptName, strings.Join(formatRules, "\n"), workspace.Timezone, sourceRule.SourceChatName, sourceRule.SourceChatID, targetChannel.Name, targetChannel.ID, renderChannelBrandMemory(targetChannel), sourceRule.RewritePrompt, sourceText))
 
 	content, _, err := c.RunToolChat(ctx, prompt, fmt.Sprintf("Source images: %s", strings.Join(imageRefs, ", ")), nil, func(ToolInvocation) (string, error) {
 		return "", nil
@@ -591,6 +593,41 @@ Source text:
 		}
 	}
 	return rewritten, nil
+}
+
+func renderChannelBrandMemory(channel domain.Channel) string {
+	if channel.Config == nil {
+		return "(none)"
+	}
+	raw, _ := channel.Config["brand_profile"].(map[string]any)
+	if raw == nil {
+		return "(none)"
+	}
+	lines := make([]string, 0, 4)
+	if tone := strings.TrimSpace(fmt.Sprint(raw["tone"])); tone != "" {
+		lines = append(lines, "- tone: "+tone)
+	}
+	if style := strings.TrimSpace(fmt.Sprint(raw["style"])); style != "" {
+		lines = append(lines, "- style: "+style)
+	}
+	if cta := strings.TrimSpace(fmt.Sprint(raw["cta"])); cta != "" {
+		lines = append(lines, "- preferred_cta: "+cta)
+	}
+	if items, ok := raw["banned_words"].([]any); ok && len(items) > 0 {
+		values := make([]string, 0, len(items))
+		for _, item := range items {
+			if value := strings.TrimSpace(fmt.Sprint(item)); value != "" {
+				values = append(values, value)
+			}
+		}
+		if len(values) > 0 {
+			lines = append(lines, "- banned_words: "+strings.Join(values, ", "))
+		}
+	}
+	if len(lines) == 0 {
+		return "(none)"
+	}
+	return strings.Join(lines, "\n")
 }
 
 func parseRewrittenPost(raw string) (domain.RewrittenPost, error) {

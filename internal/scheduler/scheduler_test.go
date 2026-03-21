@@ -121,17 +121,35 @@ func (f *fakeStore) CreateScheduledPost(context.Context, domain.ScheduledPost, [
 func (f *fakeStore) ListScheduledPosts(context.Context, string, int) ([]domain.ScheduledPost, error) {
 	return nil, nil
 }
+func (f *fakeStore) ListRecentPublishedPosts(context.Context, string, int) ([]domain.ScheduledPost, error) {
+	return nil, nil
+}
 func (f *fakeStore) ListPendingJobs(context.Context, string, int) ([]domain.PublishJob, error) {
 	return nil, nil
 }
 func (f *fakeStore) UpsertSourceRule(context.Context, domain.SourceRule) (domain.SourceRule, error) {
 	return domain.SourceRule{}, nil
 }
+func (f *fakeStore) UpsertFacebookSourceRule(context.Context, domain.FacebookSourceRule) (domain.FacebookSourceRule, error) {
+	return domain.FacebookSourceRule{}, nil
+}
 func (f *fakeStore) ListSourceRules(context.Context, string) ([]domain.SourceRule, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListFacebookSourceRules(context.Context, string) ([]domain.FacebookSourceRule, error) {
 	return nil, nil
 }
 func (f *fakeStore) ListEnabledSourceRulesByChat(context.Context, string, string) ([]domain.SourceRule, error) {
 	return nil, nil
+}
+func (f *fakeStore) AcquireDueFacebookSourceRules(context.Context, time.Time, int, string) ([]domain.FacebookSourceRule, error) {
+	return nil, nil
+}
+func (f *fakeStore) AdvanceFacebookSourceRule(context.Context, string, string, time.Time, string, string) error {
+	return nil
+}
+func (f *fakeStore) ReleaseFacebookSourceRule(context.Context, string, string, string, time.Time) error {
+	return nil
 }
 func (f *fakeStore) CreateSourceEvent(context.Context, domain.SourceEvent) (domain.SourceEvent, bool, error) {
 	return domain.SourceEvent{}, false, nil

@@ -21,6 +21,7 @@ type PagePost struct {
 	Message     string `json:"message"`
 	CreatedTime string `json:"created_time"`
 	Permalink   string `json:"permalink_url"`
+	FullPicture string `json:"full_picture"`
 }
 
 type CommentResult struct {
@@ -41,10 +42,18 @@ func (c *Client) Enabled() bool {
 }
 
 func (c *Client) ListPagePosts(ctx context.Context, pageID, accessToken string, limit int) ([]PagePost, error) {
+	return c.listPosts(ctx, pageID, accessToken, limit)
+}
+
+func (c *Client) ListPublicPagePosts(ctx context.Context, pageRef, accessToken string, limit int) ([]PagePost, error) {
+	return c.listPosts(ctx, pageRef, accessToken, limit)
+}
+
+func (c *Client) listPosts(ctx context.Context, pageRef, accessToken string, limit int) ([]PagePost, error) {
 	if !c.Enabled() {
 		return nil, fmt.Errorf("facebook graph client is not configured")
 	}
-	if strings.TrimSpace(pageID) == "" {
+	if strings.TrimSpace(pageRef) == "" {
 		return nil, fmt.Errorf("page id is required")
 	}
 	if strings.TrimSpace(accessToken) == "" {
@@ -55,11 +64,11 @@ func (c *Client) ListPagePosts(ctx context.Context, pageID, accessToken string, 
 	}
 
 	query := url.Values{}
-	query.Set("fields", "id,message,created_time,permalink_url")
+	query.Set("fields", "id,message,created_time,permalink_url,full_picture")
 	query.Set("limit", fmt.Sprintf("%d", limit))
 	query.Set("access_token", accessToken)
 
-	endpoint := fmt.Sprintf("%s/%s/posts?%s", c.baseURL, strings.TrimSpace(pageID), query.Encode())
+	endpoint := fmt.Sprintf("%s/%s/posts?%s", c.baseURL, strings.TrimSpace(pageRef), query.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err

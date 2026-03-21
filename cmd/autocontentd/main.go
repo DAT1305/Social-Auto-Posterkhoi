@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"autocontentuploadai/internal/agent"
 	"autocontentuploadai/internal/config"
@@ -80,6 +81,21 @@ func main() {
 		if err := sched.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			logger.Error("scheduler stopped", "error", err)
 			stop()
+		}
+	}()
+
+	go func() {
+		ticker := time.NewTicker(cfg.SchedulerPollInterval)
+		defer ticker.Stop()
+		for {
+			if err := adminService.PollFacebookSourceRules(ctx, cfg.SchedulerBatchSize); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Error("facebook source poller failed", "error", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
 		}
 	}()
 

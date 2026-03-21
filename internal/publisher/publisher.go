@@ -247,11 +247,62 @@ func (p *FacebookGraphPublisher) Publish(ctx context.Context, req domain.Publish
 		id = fmt.Sprintf("%v", payload["post_id"])
 	}
 
-	return domain.PublishResult{
+	result := domain.PublishResult{
 		RemoteID: id,
 		Status:   "published",
 		Metadata: payload,
-	}, nil
+	}
+	if autoReply := facebookCommentAutoReply(req.Channel.Config); autoReply != "" && id != "" {
+		commentID, commentErr := p.commentOnObject(ctx, id, autoReply, accessToken)
+		if commentErr == nil {
+			result.Metadata["auto_comment_id"] = commentID
+		} else {
+			result.Metadata["auto_comment_error"] = commentErr.Error()
+		}
+	}
+	return result, nil
+}
+
+func (p *FacebookGraphPublisher) commentOnObject(ctx context.Context, objectID, message, accessToken string) (string, error) {
+	form := url.Values{}
+	form.Set("message", strings.TrimSpace(message))
+	form.Set("access_token", strings.TrimSpace(accessToken))
+	endpoint := fmt.Sprintf("%s/%s/comments", p.baseURL, strings.TrimSpace(objectID))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", err
+	}
+	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := p.httpClient.Do(httpReq)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		return "", fmt.Errorf("facebook graph auto comment failed: %s", string(body))
+	}
+
+	var payload struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(payload.ID), nil
+}
+
+func facebookCommentAutoReply(config map[string]any) string {
+	if config == nil {
+		return ""
+	}
+	raw, _ := config["brand_profile"].(map[string]any)
+	if raw == nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(raw["comment_auto_reply"]))
 }
 
 type FacebookPersonalPublisher struct {
